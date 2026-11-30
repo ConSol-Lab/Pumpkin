@@ -42,6 +42,13 @@ pub(crate) struct PredicateNotifier {
     /// It is also used by the [`PredicateTracker`] to determine which predicates to update when a
     /// disequality [`Predicate`] has been posted.
     is_tracked: BitSet,
+    /// The tracked interval predicates (see [`Predicate`]) for each [`DomainId`].
+    ///
+    /// The [`PredicateTracker`]s track predicates over single values, so interval predicates are
+    /// tracked separately: after every update of a domain, the tracked interval predicates over it
+    /// of which the value is not known yet are evaluated (see
+    /// [`PredicateNotifier::update_interval_predicates`]).
+    interval_predicates: KeyedVec<DomainId, Vec<PredicateId>>,
 }
 
 impl PredicateNotifier {
@@ -83,6 +90,8 @@ impl PredicateNotifier {
         event: DomainEvent,
         domain: DomainId,
     ) {
+        self.update_interval_predicates(assignments, domain);
+
         if self.domain_id_to_predicate_tracker.len() <= domain.index() {
             // If no predicate has been registered for this domain id then we do nothing
             return;
@@ -120,6 +129,24 @@ impl PredicateNotifier {
         }
     }
 
+    /// Evaluates the tracked interval predicates over the provided domain of which the value is
+    /// not known yet; the ones which have become true are stored for notification.
+    fn update_interval_predicates(&mut self, assignments: &Assignments, domain: DomainId) {
+        let Some(interval_predicates) = self.interval_predicates.get(domain) else {
+            return;
+        };
+
+        for &predicate_id in interval_predicates {
+            // This stores the value of the predicate if it is known now (and does nothing if its
+            // value was already known).
+            let _ = self.predicate_id_assignments.evaluate(
+                predicate_id,
+                assignments,
+                &self.predicate_to_id,
+            );
+        }
+    }
+
     /// This method will extend the scope of [`PredicateNotifier`] by adding the provided
     /// [`Predicate`] to its scope.
     pub(crate) fn track_predicate(
@@ -134,6 +161,13 @@ impl PredicateNotifier {
         }
 
         let predicate = self.predicate_to_id.get_predicate(id);
+
+        if predicate.is_interval_predicate() {
+            self.interval_predicates
+                .accomodate(predicate.get_domain(), Vec::new());
+            self.interval_predicates[predicate.get_domain()].push(id);
+            return;
+        }
 
         // First, we resize the number of DomainIds for which we store predicate trackers
         if self.domain_id_to_predicate_tracker.len() <= predicate.get_domain().index() {
@@ -153,5 +187,80 @@ impl PredicateNotifier {
         let added =
             self.domain_id_to_predicate_tracker[predicate.get_domain()].track(predicate, id);
         pumpkin_assert_simple!(added, "Expected {predicate:?} to not be tracked yet");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::notifications::NotificationEngine;
+    use crate::predicate;
+
+    #[test]
+    fn interval_predicates_are_notified_when_they_become_true() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let mut trailed_values = TrailedValues::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        let mut notifier = PredicateNotifier::default();
+        let not_in_id = notifier.predicate_to_id.get_id(not_in);
+        let in_id = notifier.predicate_to_id.get_id(!not_in);
+        notifier.track_predicate(not_in_id, &mut trailed_values, &assignments);
+        notifier.track_predicate(in_id, &mut trailed_values, &assignments);
+
+        // Removing all but one value of the interval does not make it true yet.
+        assignments.new_checkpoint();
+        notifier.predicate_id_assignments.new_checkpoint();
+        trailed_values.new_checkpoint();
+        for value in 3..=5 {
+            let _ = assignments
+                .post_predicate(predicate!(x != value), None, &mut notification_engine)
+                .expect("non-empty domain");
+        }
+        notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
+        assert_eq!(notifier.drain_satisfied_predicates().count(), 0);
+
+        let _ = assignments
+            .post_predicate(predicate!(x != 6), None, &mut notification_engine)
+            .expect("non-empty domain");
+        notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
+        assert_eq!(
+            notifier.drain_satisfied_predicates().collect::<Vec<_>>(),
+            vec![not_in_id]
+        );
+
+        // A predicate of which the value is known is not notified again.
+        let _ = assignments
+            .post_predicate(predicate!(x != 8), None, &mut notification_engine)
+            .expect("non-empty domain");
+        notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
+        assert_eq!(notifier.drain_satisfied_predicates().count(), 0);
+
+        // After backtracking, the negation becomes true when the domain lies within the interval.
+        let _ = assignments.synchronise(0, &mut notification_engine);
+        notifier.predicate_id_assignments.synchronise(0);
+        trailed_values.synchronise(0);
+        assignments.new_checkpoint();
+        notifier.predicate_id_assignments.new_checkpoint();
+        trailed_values.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x >= 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignments
+            .post_predicate(predicate!(x <= 5), None, &mut notification_engine)
+            .expect("non-empty domain");
+        notifier.on_update(
+            &mut trailed_values,
+            &assignments,
+            DomainEvent::UpperBound,
+            x,
+        );
+        assert_eq!(
+            notifier.drain_satisfied_predicates().collect::<Vec<_>>(),
+            vec![in_id]
+        );
     }
 }
