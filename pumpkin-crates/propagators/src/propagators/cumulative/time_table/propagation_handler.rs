@@ -384,7 +384,14 @@ impl CumulativePropagationHandler {
                 //
                 // This explanation does not depend on the removed time-point, so all of the
                 // time-points are removed at once using the same explanation.
-                if lower_bound_removed_time_points > upper_bound_removed_time_points {
+                //
+                // If all of the time-points have already been removed, then we do not need to
+                // create the explanation.
+                if !context.contains_any_in_range(
+                    &propagating_task.start_variable,
+                    lower_bound_removed_time_points,
+                    upper_bound_removed_time_points,
+                ) {
                     return Ok(());
                 }
 
@@ -437,6 +444,17 @@ impl CumulativePropagationHandler {
                         profile.end,
                     );
                     let chunk_end = min(explanation_point, upper_bound_removed_time_points);
+
+                    // If all of the time-points in this chunk have already been removed, then we
+                    // do not need to create the explanation.
+                    if !context.contains_any_in_range(
+                        &propagating_task.start_variable,
+                        chunk_start,
+                        chunk_end,
+                    ) {
+                        chunk_start = chunk_end + 1;
+                        continue;
+                    }
 
                     let explanation: PropositionalConjunction =
                         create_pointwise_propagation_explanation(
