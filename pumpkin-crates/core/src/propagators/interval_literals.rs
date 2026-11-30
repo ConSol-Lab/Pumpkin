@@ -384,17 +384,17 @@ fn propagate_definition(
                     (reason, inference_code),
                 )?;
             } else {
-                for value in lower_bound..=upper_bound {
-                    if context.contains(&domain, value) {
-                        context.post(
-                            predicate!(domain != value),
-                            (
-                                PropositionalConjunction::from(literal_false),
-                                inference_code,
-                            ),
-                        )?;
-                    }
-                }
+                // The interval lies strictly within the bounds, so it is removed as a single range
+                // (the values which are not in the domain anymore are skipped).
+                context.remove_range(
+                    &domain,
+                    lower_bound,
+                    upper_bound,
+                    (
+                        PropositionalConjunction::from(literal_false),
+                        inference_code,
+                    ),
+                )?;
             }
         }
         None => {
