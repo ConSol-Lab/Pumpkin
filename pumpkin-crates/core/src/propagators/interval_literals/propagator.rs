@@ -1,41 +1,14 @@
-//! Extension literals of the form `l <-> [x in [a, b]]` which can be created during search.
-//!
-//! The [`IntervalLiterals`] registry (owned by the [`State`]) maps intervals to their literals and
-//! stores the definitions. A single [`IntervalDefinitionPropagator`] enforces all definitions; it
-//! does not capture any state at construction, which makes it safe to add definitions at any
-//! checkpoint.
-//!
-//! A definition can miss a propagation when its literal was created at checkpoint `k` and the
-//! solver backtracks to a checkpoint below `k`: at that point the domain of `x` can already imply
-//! the value of the literal, without any event notifying the propagator. To deal with this, the
-//! propagator keeps a separate definitions queue, containing newly created definitions and
-//! definitions of which the assignment of the literal was undone. At every fixed point, the
-//! definitions in this queue which require propagation are moved to the regular propagation queue
-//! (see [`State::propagate_to_fixed_point`]).
-//!
-//! In general, a definition is only enqueued if propagating it would change the domains (see
-//! `requires_propagation`). For example, assigning the literal of a definition (which can be done
-//! by the propagator itself) leads to an event on the literal, but nothing needs to be propagated
-//! if the domain of `x` already reflects the value of the literal.
-//!
-//! Once the literal of a definition is assigned and the definition has been propagated, events on
-//! `x` cannot lead to further propagations of the definition; hence, these events are ignored
-//! (see [`IntervalDefinitionPropagator::notify`]). To distinguish the events on `x` from those on
-//! the literal, the definition with index `i` registers the [`LocalId`] `2 * i` for `x` and
-//! `2 * i + 1` for its literal.
+//! The propagator which enforces the definitions of the interval literals; see the
+//! [module documentation](super).
 
 use bit_set::BitSet;
 
+use super::IntervalDefinition;
+use super::IntervalLiterals;
 use crate::basic_types::PropositionalConjunction;
-use crate::containers::HashMap;
 use crate::declare_inference_label;
 use crate::engine::Assignments;
-use crate::engine::notifications::DomainEvent;
-use crate::engine::notifications::DomainEvents;
-use crate::engine::notifications::NotificationEngine;
 use crate::predicate;
-use crate::predicates::Predicate;
-use crate::predicates::PredicateType;
 use crate::proof::InferenceCode;
 use crate::propagation::Domains;
 use crate::propagation::EnqueueDecision;
@@ -49,186 +22,22 @@ use crate::propagation::Propagator;
 use crate::propagation::PropagatorConstructor;
 use crate::propagation::PropagatorConstructorContext;
 use crate::propagation::PropagatorSpec;
-use crate::propagation::PropagatorVarId;
 use crate::propagation::ReadDomains;
 use crate::propagation::RuntimeCheckers;
 use crate::pumpkin_assert_simple;
 use crate::state::PropagationStatusCP;
-use crate::state::PropagatorHandle;
-#[cfg(doc)]
-use crate::state::State;
-use crate::variables::DomainId;
-use crate::variables::Literal;
 
 declare_inference_label!(pub(crate) IntervalLiteralDefinition);
 
-/// The definition `literal <-> [domain in [lower_bound, upper_bound]]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IntervalDefinition {
-    pub(crate) domain: DomainId,
-    pub(crate) lower_bound: i32,
-    pub(crate) upper_bound: i32,
-    pub(crate) literal: Literal,
-}
-
-/// Registry of the interval literals; see the module documentation.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct IntervalLiterals {
-    /// The propagator enforcing the definitions; interval literals can only be created once it
-    /// has been added.
-    handle: Option<PropagatorHandle<IntervalDefinitionPropagator>>,
-    /// Maps `(domain, lower_bound, upper_bound)` to the corresponding literal.
-    literals: HashMap<(DomainId, i32, i32), Literal>,
-    /// The definitions; the index of a definition is used as its [`LocalId`].
-    definitions: Vec<IntervalDefinition>,
-    /// Maps the domain of an interval literal to the index of its definition.
-    definition_of_literal: HashMap<DomainId, usize>,
-}
-
-impl IntervalLiterals {
-    pub(crate) fn handle(&self) -> Option<PropagatorHandle<IntervalDefinitionPropagator>> {
-        self.handle
-    }
-
-    pub(crate) fn num_definitions(&self) -> usize {
-        self.definitions.len()
-    }
-
-    pub(crate) fn definition(&self, index: usize) -> IntervalDefinition {
-        self.definitions[index]
-    }
-
-    /// Returns the definition of the provided literal domain, if it is an interval literal.
-    #[allow(unused, reason = "Used when checking propagations")]
-    pub(crate) fn definition_of(&self, literal_domain: DomainId) -> Option<IntervalDefinition> {
-        self.definition_of_literal
-            .get(&literal_domain)
-            .map(|&index| self.definitions[index])
-    }
-
-    /// Returns the literal `[domain in [lower_bound, upper_bound]]`, creating it (and attaching
-    /// its definition) if it does not exist yet.
-    ///
-    /// Can be called at any checkpoint.
-    pub(crate) fn get_or_create(
-        &mut self,
-        domain: DomainId,
-        lower_bound: i32,
-        upper_bound: i32,
-        assignments: &mut Assignments,
-        notification_engine: &mut NotificationEngine,
-    ) -> Literal {
-        pumpkin_assert_simple!(
-            lower_bound < upper_bound,
-            "an interval literal should contain at least two values"
-        );
-
-        if let Some(&literal) = self.literals.get(&(domain, lower_bound, upper_bound)) {
-            return literal;
-        }
-
-        let handle = self
-            .handle
-            .expect("the interval definition propagator should be added before creating literals");
-
-        let literal_domain = assignments.grow_permanent(0, 1);
-        notification_engine.grow();
-        let literal = Literal::new(literal_domain);
-
-        let index = self.definitions.len();
-        let domain_var = PropagatorVarId {
-            propagator: handle.propagator_id(),
-            variable: domain_local_id(index),
-        };
-        let literal_var = PropagatorVarId {
-            propagator: handle.propagator_id(),
-            variable: literal_local_id(index),
-        };
-        // An assignment of the interval variable always coincides with a lower-bound or
-        // upper-bound event, so the definition does not need to be notified of it separately.
-        notification_engine.register(
-            domain,
-            DomainEvents::BOUNDS.events() | DomainEvent::Removal,
-            domain_var,
-        );
-        notification_engine.register(literal_domain, DomainEvents::ASSIGN.events(), literal_var);
-        notification_engine.watch_all_backtrack(
-            literal_domain,
-            DomainEvents::ASSIGN.events(),
-            literal_var,
-        );
-
-        self.definitions.push(IntervalDefinition {
-            domain,
-            lower_bound,
-            upper_bound,
-            literal,
-        });
-        let _ = self
-            .literals
-            .insert((domain, lower_bound, upper_bound), literal);
-        let _ = self.definition_of_literal.insert(literal_domain, index);
-
-        literal
-    }
-
-    /// Rewrites a predicate over an interval literal into the predicates over the interval
-    /// variable which it implies; other predicates are returned unchanged.
-    ///
-    /// - `l` is rewritten to `[x >= a] /\ [x <= b]`
-    /// - `!l` is rewritten to `[x != v]` for all `v` in `[a, b]`
-    #[allow(unused, reason = "Used when checking propagations")]
-    pub(crate) fn expand(&self, predicate: Predicate) -> Vec<Predicate> {
-        let Some(definition) = self.definition_of(predicate.get_domain()) else {
-            return vec![predicate];
-        };
-        let IntervalDefinition {
-            domain,
-            lower_bound,
-            upper_bound,
-            ..
-        } = definition;
-
-        // The literal is a 0-1 variable, so we determine which value the predicate fixes it to.
-        let rhs = predicate.get_right_hand_side();
-        let literal_value = match predicate.get_predicate_type() {
-            PredicateType::LowerBound => (rhs >= 1).then_some(true),
-            PredicateType::UpperBound => (rhs <= 0).then_some(false),
-            PredicateType::Equal => Some(rhs >= 1),
-            PredicateType::NotEqual => Some(rhs <= 0),
-        };
-
-        match literal_value {
-            Some(true) => vec![
-                predicate,
-                predicate!(domain >= lower_bound),
-                predicate!(domain <= upper_bound),
-            ],
-            Some(false) => std::iter::once(predicate)
-                .chain((lower_bound..=upper_bound).map(|value| predicate!(domain != value)))
-                .collect(),
-            None => vec![predicate],
-        }
-    }
-
-    /// Sets the propagator which enforces the definitions.
-    pub(crate) fn set_propagator(
-        &mut self,
-        handle: PropagatorHandle<IntervalDefinitionPropagator>,
-    ) {
-        self.handle = Some(handle);
-    }
-}
-
 /// The [`LocalId`] with which the definition with the provided index registers the events on its
 /// interval variable.
-fn domain_local_id(index: usize) -> LocalId {
+pub(super) fn domain_local_id(index: usize) -> LocalId {
     LocalId::from(2 * index as u32)
 }
 
 /// The [`LocalId`] with which the definition with the provided index registers the events on its
 /// literal.
-fn literal_local_id(index: usize) -> LocalId {
+pub(super) fn literal_local_id(index: usize) -> LocalId {
     LocalId::from(2 * index as u32 + 1)
 }
 
@@ -394,7 +203,6 @@ impl Propagator for IntervalDefinitionPropagator {
     }
 }
 
-/// Propagates `literal <-> [domain in [lower_bound, upper_bound]]`.
 /// Returns whether [`propagate_definition`] changes the domains for the provided definition.
 ///
 /// This is the case if the literal is assigned but the domain of the interval variable does not
@@ -423,6 +231,7 @@ fn requires_propagation(assignments: &Assignments, definition: IntervalDefinitio
     }
 }
 
+/// Propagates `literal <-> [domain in [lower_bound, upper_bound]]`.
 fn propagate_definition(
     context: &mut PropagationContext,
     definition: IntervalDefinition,
@@ -513,6 +322,7 @@ fn propagate_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::notifications::DomainEvent;
     use crate::state::State;
 
     #[test]
@@ -605,18 +415,6 @@ mod tests {
         let _ = state.post(predicate!(x == 8)).unwrap();
         state.propagate_to_fixed_point().unwrap();
         assert_eq!(state.get_literal_value(literal), Some(false));
-    }
-
-    #[test]
-    fn same_interval_gives_same_literal() {
-        let mut state = State::default();
-        state.add_interval_definition_propagator();
-        let x = state.new_interval_variable(0, 10, None);
-
-        let first = state.get_propagation_context().interval_literal(x, 3, 6);
-        let second = state.get_propagation_context().interval_literal(x, 3, 6);
-
-        assert_eq!(first, second);
     }
 
     /// The literal is created at checkpoint 2 but is implied from checkpoint 1 onwards. After
