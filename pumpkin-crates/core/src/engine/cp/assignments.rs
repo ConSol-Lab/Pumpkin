@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
+
 use crate::basic_types::Trail;
-use crate::containers::HashMap;
 use crate::containers::KeyedVec;
 use crate::engine::cp::reason::ReasonRef;
 use crate::engine::notifications::NotificationEngine;
@@ -326,16 +327,18 @@ impl Assignments {
         }
 
         // Add holes.
-        for hole in &self.domains[domain_id].holes {
+        for (&start, piece) in &self.domains[domain_id].holes {
+            if piece.update_info.checkpoint == 0 {
+                continue;
+            }
             // Only record holes that are within the lower and upper bound,
             // that are not root assignments.
             // Since bound values cannot be in the holes,
             // we can use '<' or '>'.
-            if hole.1.checkpoint > 0
-                && domain.lower_bound() < *hole.0
-                && *hole.0 < domain.upper_bound()
-            {
-                predicates.push(predicate![domain_id != *hole.0]);
+            for hole in start..=piece.end {
+                if domain.lower_bound() < hole && hole < domain.upper_bound() {
+                    predicates.push(predicate![domain_id != hole]);
+                }
             }
         }
         predicates
@@ -882,6 +885,15 @@ struct PairDecisionLevelTrailPosition {
     trail_position: usize,
 }
 
+/// A piece of consecutive values `[start, end]` (both inclusive) which were removed from a domain
+/// at the same time; the start of the piece is the key in [`IntegerDomain::holes`].
+#[derive(Clone, Copy, Debug)]
+struct HolePiece {
+    /// The last value of the removed piece (inclusive).
+    end: i32,
+    update_info: PairDecisionLevelTrailPosition,
+}
+
 #[derive(Clone, Debug)]
 struct BoundUpdateInfo {
     bound: i32,
@@ -891,7 +903,12 @@ struct BoundUpdateInfo {
 
 #[derive(Clone, Debug)]
 struct HoleUpdateInfo {
-    removed_value: i32,
+    /// The first value of the removed piece (inclusive); this is the key of the piece in
+    /// [`IntegerDomain::holes`].
+    start: i32,
+    /// The last value of the removed piece (inclusive), i.e., the removed values are
+    /// `start..=end`.
+    end: i32,
 
     checkpoint: usize,
 
@@ -913,9 +930,12 @@ struct IntegerDomain {
     hole_updates: Vec<HoleUpdateInfo>,
     /// Auxiliary data structure to make it easy to check if a value is present or not.
     /// This is done to avoid going through 'hole_updates'.
-    /// It maps a removed value with its decision level and trail position.
-    /// In the future we could consider using direct hashing if the domain is small.
-    holes: HashMap<i32, PairDecisionLevelTrailPosition>,
+    ///
+    /// Each entry is a piece of consecutive values which were removed by a single removal; it maps
+    /// the first value of the piece to the last value of the piece and the decision level and
+    /// trail position of the removal. The pieces are disjoint, but pieces are not merged when they
+    /// are adjacent, so that the time of removal is known for every value.
+    holes: BTreeMap<i32, HolePiece>,
     // Records the trail entry at which all of the root bounds are true
     initial_bounds_below_trail: usize,
     /// The holes that exist in the input problem.
@@ -1044,10 +1064,20 @@ impl IntegerDomain {
         IntegerDomainIterator::new(self)
     }
 
+    /// Returns the removed piece which contains `value`, if any.
+    fn hole_containing(&self, value: i32) -> Option<HolePiece> {
+        self.holes
+            .range(..=value)
+            .next_back()
+            .and_then(|(_, piece)| (value <= piece.end).then_some(*piece))
+    }
+
+    fn is_hole(&self, value: i32) -> bool {
+        self.hole_containing(value).is_some()
+    }
+
     fn contains(&self, value: i32) -> bool {
-        self.lower_bound() <= value
-            && value <= self.upper_bound()
-            && !self.holes.contains_key(&value)
+        self.lower_bound() <= value && value <= self.upper_bound() && !self.is_hole(value)
     }
 
     fn contains_at_trail_position(&self, value: i32, trail_position: usize) -> bool {
@@ -1062,8 +1092,8 @@ impl IntegerDomain {
 
         // In case the hole is made at the given trail position or earlier,
         // the value is not in the domain.
-        if let Some(hole_info) = self.holes.get(&value)
-            && hole_info.trail_position <= trail_position
+        if let Some(piece) = self.hole_containing(value)
+            && piece.update_info.trail_position <= trail_position
         {
             return false;
         }
@@ -1080,13 +1110,14 @@ impl IntegerDomain {
     ) -> bool {
         if removed_value < self.lower_bound()
             || removed_value > self.upper_bound()
-            || self.holes.contains_key(&removed_value)
+            || self.is_hole(removed_value)
         {
             return false;
         }
 
         self.hole_updates.push(HoleUpdateInfo {
-            removed_value,
+            start: removed_value,
+            end: removed_value,
             checkpoint,
             triggered_lower_bound_update: false,
             triggered_upper_bound_update: false,
@@ -1095,9 +1126,12 @@ impl IntegerDomain {
         // because the later if statements may use the holes.
         let old_none_entry = self.holes.insert(
             removed_value,
-            PairDecisionLevelTrailPosition {
-                checkpoint,
-                trail_position,
+            HolePiece {
+                end: removed_value,
+                update_info: PairDecisionLevelTrailPosition {
+                    checkpoint,
+                    trail_position,
+                },
             },
         );
         pumpkin_assert_moderate!(old_none_entry.is_none());
@@ -1156,10 +1190,16 @@ impl IntegerDomain {
     }
 
     fn update_upper_bound_with_respect_to_holes(&mut self) {
-        while self.holes.contains_key(&self.upper_bound())
-            && self.lower_bound() <= self.upper_bound()
+        // Jump over the removed pieces which contain the upper bound; note that pieces can be
+        // adjacent, so this may jump over several pieces.
+        while self.lower_bound() <= self.upper_bound()
+            && let Some((&start, _)) = self
+                .holes
+                .range(..=self.upper_bound())
+                .next_back()
+                .filter(|(_, piece)| self.upper_bound() <= piece.end)
         {
-            self.upper_bound_updates.last_mut().unwrap().bound -= 1;
+            self.upper_bound_updates.last_mut().unwrap().bound = start - 1;
         }
     }
 
@@ -1198,10 +1238,12 @@ impl IntegerDomain {
     }
 
     fn update_lower_bound_with_respect_to_holes(&mut self) {
-        while self.holes.contains_key(&self.lower_bound())
-            && self.lower_bound() <= self.upper_bound()
+        // Jump over the removed pieces which contain the lower bound; note that pieces can be
+        // adjacent, so this may jump over several pieces.
+        while self.lower_bound() <= self.upper_bound()
+            && let Some(piece) = self.hole_containing(self.lower_bound())
         {
-            self.lower_bound_updates.last_mut().unwrap().bound += 1;
+            self.lower_bound_updates.last_mut().unwrap().bound = piece.end + 1;
         }
     }
 
@@ -1212,8 +1254,8 @@ impl IntegerDomain {
         } else {
             self.lower_bound() >= self.initial_lower_bound()
                 && self.upper_bound() <= self.initial_upper_bound()
-                && !self.holes.contains_key(&self.lower_bound())
-                && !self.holes.contains_key(&self.upper_bound())
+                && !self.is_hole(self.lower_bound())
+                && !self.is_hole(self.upper_bound())
         }
     }
 
@@ -1249,12 +1291,16 @@ impl IntegerDomain {
                     .hole_updates
                     .pop()
                     .expect("Must have record of domain removal.");
-                pumpkin_assert_moderate!(hole_update.removed_value == not_equal_constant);
+                pumpkin_assert_moderate!(
+                    hole_update.start == not_equal_constant
+                        && hole_update.end == not_equal_constant
+                );
 
-                let _ = self
+                let removed_piece = self
                     .holes
-                    .remove(&not_equal_constant)
+                    .remove(&hole_update.start)
                     .expect("Must be present.");
+                pumpkin_assert_moderate!(removed_piece.end == hole_update.end);
 
                 if hole_update.triggered_lower_bound_update {
                     let _ = self.lower_bound_updates.pop();
@@ -1336,8 +1382,8 @@ impl IntegerDomain {
                 // Check the explictly stored holes.
                 // If the value has been removed explicitly,
                 // then the stored time is the first time the value was removed.
-                if let Some(hole_info) = self.holes.get(&value) {
-                    Some(*hole_info)
+                if let Some(piece) = self.hole_containing(value) {
+                    Some(piece.update_info)
                 } else {
                     // Otherwise, check the case when the lower/upper bound surpassed the value.
                     // If this never happened, then report that the predicate is not true.
@@ -1398,7 +1444,7 @@ impl IntegerDomain {
         self.hole_updates
             .iter()
             .filter(move |entry| entry.checkpoint == checkpoint)
-            .map(|entry| entry.removed_value)
+            .flat_map(|entry| entry.start..=entry.end)
     }
 
     /// Returns the holes which were created on the current decision level.
@@ -1410,13 +1456,15 @@ impl IntegerDomain {
             .iter()
             .rev()
             .take_while(move |entry| entry.checkpoint == current_checkpoint)
-            .map(|entry| entry.removed_value)
+            .flat_map(|entry| entry.start..=entry.end)
     }
 
     /// Returns all of the holes (currently) in the domain of `var` (including ones which were
     /// created at previous decision levels).
     pub(crate) fn get_holes(&self) -> impl Iterator<Item = i32> + '_ {
-        self.holes.keys().copied()
+        self.holes
+            .iter()
+            .flat_map(|(&start, piece)| start..=piece.end)
     }
 }
 
@@ -1456,11 +1504,11 @@ impl Iterator for IntegerDomainIterator<'_> {
 
         self.current_value += 1;
         // If the current value is within the bounds, but is not in the domain,
-        // linearly look for the next non-hole value.
+        // jump over the removed pieces to the next non-hole value.
         while self.current_value <= self.domain.upper_bound()
-            && !self.domain.contains(self.current_value)
+            && let Some(piece) = self.domain.hole_containing(self.current_value)
         {
-            self.current_value += 1;
+            self.current_value = piece.end + 1;
         }
         result
     }
