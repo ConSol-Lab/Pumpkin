@@ -427,6 +427,41 @@ fn propagator_propagates_with_holes<P: TimeTableTestCase>() {
     }
 }
 
+fn propagator_propagates_holes_in_chunks_with_pointwise_explanations<P: TimeTableTestCase>() {
+    let mut state = State::default();
+    let s1 = state.new_interval_variable(10, 10, None);
+    let s2 = state.new_interval_variable(0, 20, None);
+
+    let options = CumulativePropagatorOptions {
+        allow_holes_in_domain: true,
+        explanation_type: CumulativeExplanationType::Pointwise,
+        ..Default::default()
+    };
+    add_propagator::<P>(&mut state, &[(s1, 5, 1), (s2, 4, 1)], 1, options).expect("No conflict");
+    state.assert_bounds(s2, 0, 20);
+
+    // The profile [10, 14] removes the start times [7, 14] of s2; the chunk [7, 10] is explained
+    // by the time-point 10 of the profile.
+    for removed in 7..=10 {
+        assert!(!state.contains(s2, removed));
+        assert_eq!(
+            conjunction!([s1 >= 6] & [s1 <= 10]),
+            reason_for(&mut state, predicate!(s2 != removed))
+        );
+    }
+    for removed in 11..=14 {
+        assert!(!state.contains(s2, removed));
+        let expected = match P::STRATEGY {
+            // Every time-point is a separate profile, and the start time `removed` is first removed
+            // by the profile at the time-point `removed`
+            TimeTableStrategy::PerPoint => conjunction!([s1 >= removed - 4] & [s1 <= removed]),
+            // The chunk [11, 14] is explained by the time-point 14 of the profile
+            TimeTableStrategy::OverInterval => conjunction!([s1 >= 10] & [s1 <= 14]),
+        };
+        assert_eq!(expected, reason_for(&mut state, predicate!(s2 != removed)));
+    }
+}
+
 fn propagator_propagates_sequence_with_gap_equal_to_processing_time<P: TimeTableTestCase>() {
     let mut state = State::default();
     let s1 = state.new_interval_variable(5, 5, None);
@@ -656,6 +691,11 @@ macro_rules! time_table_tests {
                 #[test]
                 fn propagator_propagates_with_holes() {
                     super::propagator_propagates_with_holes::<$propagator>()
+                }
+
+                #[test]
+                fn propagator_propagates_holes_in_chunks_with_pointwise_explanations() {
+                    super::propagator_propagates_holes_in_chunks_with_pointwise_explanations::<$propagator>()
                 }
 
                 #[test]

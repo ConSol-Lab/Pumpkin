@@ -1124,7 +1124,12 @@ impl State {
                     // creating a hole cannot result in the upper bound being lower to the
                     // hole, there must be some other reason for that to happen, which we would
                     // find earlier.
-                    pumpkin_assert_simple!(input_upper_bound < not_equal_constant);
+                    //
+                    // If the trail entry removed a range of values `not_equal_constant..=end`,
+                    // then the upper bound was lowered below `not_equal_constant`, so any
+                    // upper-bound smaller than `end` became true at this trail entry.
+                    let last_removed_value = trail_entry.range_end.unwrap_or(not_equal_constant);
+                    pumpkin_assert_simple!(input_upper_bound < last_removed_value);
 
                     // The reason for the input predicate [x <= a] is computed recursively as
                     // the reason for [x <= a + 1] & [x != a + 1].
@@ -1196,9 +1201,11 @@ mod tests {
     use crate::engine::cp::reason::StoredReason;
     use crate::predicate;
     use crate::proof::InferenceCode;
+    use crate::propagation::PropagationContext;
     use crate::state::CurrentNogood;
     use crate::state::PropagatorId;
     use crate::state::State;
+    use crate::variables::TransformableVariable;
 
     declare_inference_label!(TestLabel);
 
@@ -1282,5 +1289,70 @@ mod tests {
             state.get_propagation_reason(predicate!(x >= 4), &mut buffer, CurrentNogood::empty());
         assert!(inference_code.is_none());
         assert_eq!(buffer, vec![predicate!(x >= 3), predicate!(x != 3)]);
+    }
+
+    #[test]
+    fn upper_bound_lowered_by_range_is_explained_by_removed_values() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        let tag = state.new_constraint_tag();
+        let slot = state.reason_store.new_slot();
+        let removed = state
+            .assignments
+            .remove_range_from_domain(
+                x,
+                7,
+                10,
+                Some(slot.reason_ref()),
+                &mut state.notification_engine,
+            )
+            .expect("non-empty domain");
+        assert!(removed);
+        let _ = slot.populate(
+            PropagatorId::create_from_index(0),
+            StoredReason::Eager(conjunction!(), InferenceCode::new(tag, TestLabel)),
+        );
+
+        // The range [7, 10] lowered the upper-bound to 6; an upper-bound within the range is
+        // explained using the next removed value.
+        let mut buffer = vec![];
+        let inference_code =
+            state.get_propagation_reason(predicate!(x <= 8), &mut buffer, CurrentNogood::empty());
+        assert!(inference_code.is_none());
+        assert_eq!(buffer, vec![predicate!(x <= 9), predicate!(x != 9)]);
+    }
+
+    #[test]
+    fn remove_range_of_view_removes_range_of_underlying_domain() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+        let tag = state.new_constraint_tag();
+        let inference_code = InferenceCode::new(tag, TestLabel);
+        let num_trail_entries = state.assignments.num_trail_entries();
+
+        let mut context = PropagationContext::new(
+            &mut state.trailed_values,
+            &mut state.assignments,
+            &mut state.reason_store,
+            &mut state.notification_engine,
+            PropagatorId::create_from_index(0),
+        );
+        // The values -9..=-3 of -2 * x correspond to the values 2..=4 of x.
+        context
+            .remove_range(&x.scaled(-2), -9, -3, (conjunction!(), &inference_code))
+            .expect("non-empty domain");
+        // A constant is not a view over a domain; removing values other than the constant has no
+        // effect.
+        context
+            .remove_range(&5, 6, 10, (conjunction!(), &inference_code))
+            .expect("non-empty domain");
+
+        assert_eq!(
+            state.assignments.get_domain_iterator(x).collect::<Vec<_>>(),
+            vec![0, 1, 5, 6, 7, 8, 9, 10]
+        );
+        // The range is removed using a single trail entry.
+        assert_eq!(state.assignments.num_trail_entries(), num_trail_entries + 1);
     }
 }
