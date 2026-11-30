@@ -152,6 +152,10 @@ impl PropagationMode {
     /// are being learned.
     ///
     /// Note that this method does *not* check whether the propagation conditions have been met.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shares the state of the extended nogood propagation"
+    )]
     pub(crate) fn perform_propagation(
         &self,
         context: &mut PropagationContext,
@@ -160,6 +164,7 @@ impl PropagationMode {
         nogood_id: NogoodId,
         statistics: &mut NogoodPropagatorStatistics,
         domain_description: &mut DomainDescription,
+        interval_literal_min_run_length: Option<usize>,
     ) -> PropagationStatusCP {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
@@ -172,6 +177,7 @@ impl PropagationMode {
                     statistics,
                     Some(nogood_id),
                     domain_description,
+                    interval_literal_min_run_length,
                 )?;
             }
             PropagationMode::UnitPropagation => {

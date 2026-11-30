@@ -40,6 +40,13 @@ pub struct LearningOptions {
     pub activity_bump_increment: f32,
     /// The priority of the nogood propagator.
     pub nogood_propagator_priority: Priority,
+    /// When set, extended nogood propagation removes an interval of at least this many values
+    /// from a domain by falsifying a single interval literal `[x in [a, b]]` (created during
+    /// search) rather than by removing each value separately.
+    ///
+    /// Only has an effect when using extended nogood propagation; not supported when logging a
+    /// proof.
+    pub interval_literal_min_run_length: Option<usize>,
 }
 impl Default for LearningOptions {
     fn default() -> Self {
@@ -53,6 +60,7 @@ impl Default for LearningOptions {
             lbd_threshold_low: 3,
             activity_bump_increment: 1.0,
             nogood_propagator_priority: Priority::High,
+            interval_literal_min_run_length: None,
         }
     }
 }

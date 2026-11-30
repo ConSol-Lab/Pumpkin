@@ -123,6 +123,9 @@ create_statistics_struct!(
         num_extended_upper_bound_propagations: usize,
         /// Records the number of disequalities propagated by extended nogood propagation.
         num_extended_disequality_propagations: usize,
+        /// Records the number of intervals removed by extended nogood propagation by falsifying an
+        /// interval literal.
+        num_extended_interval_literal_propagations: usize,
         /// The average number of [`Predicate`]s describing the propagated domain when performing
         /// extended nogood propagation.
         average_num_predicates_describing_domain_when_propagating_extended: CumulativeMovingAverage<usize>
@@ -135,19 +138,50 @@ struct LazyNogoodExplanation {
     /// The [`NogoodId`] of the nogood which caused the propagation.
     #[bits(32)]
     nogood_id: NogoodId,
-    /// Whether extended nogood propagation takes place; if this is the case, then a different
-    /// explanation than when using unit propagation is generated.
-    #[bits(1)]
-    explains_extended_propagation: bool,
-    /// Whether the extended nogood propagation was a unit propagation.
-    #[bits(1)]
-    is_extended_unit_propagation: bool,
-    /// When extended nogood propagation performs unit propagation, the lazy explanation expects
-    /// the propagated atomic constraint at the 0-th index. However, this invariant is not
-    /// maintained when performing extended nogood propagation, so this index is used to indicate
-    /// the [`PredicateId`] of the propagating atomic constraint.
+    /// Which kind of propagation is explained; this determines how the explanation is generated.
+    #[bits(2)]
+    kind: ExplanationKind,
+    /// The meaning depends on the [`ExplanationKind`]:
+    /// - [`ExplanationKind::ExtendedUnitPropagation`]: the lazy explanation expects the propagated
+    ///   atomic constraint at the 0-th index. However, this invariant is not maintained when
+    ///   performing extended nogood propagation, so this index is used to indicate the
+    ///   [`PredicateId`] of the propagating atomic constraint.
+    /// - [`ExplanationKind::IntervalRemoval`]: the [`PredicateId`] of a predicate in the nogood
+    ///   over the variable from which the interval is removed.
     #[bits(30)]
     unit_propagation_index: u32,
+}
+
+/// The kind of propagation explained by a [`LazyNogoodExplanation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExplanationKind {
+    /// Unit propagation of the predicate at index 0 of the nogood.
+    ///
+    /// Note that this should be 0, since the lazy code of a unit propagation is the nogood id.
+    UnitPropagation = 0,
+    /// Extended nogood propagation which propagates a single predicate (see
+    /// [`LazyNogoodExplanation::unit_propagation_index`]).
+    ExtendedUnitPropagation = 1,
+    /// Extended nogood propagation which propagates a bound or removes a value.
+    ExtendedPropagation = 2,
+    /// Extended nogood propagation which removes an interval of values by falsifying an interval
+    /// literal.
+    IntervalRemoval = 3,
+}
+
+impl ExplanationKind {
+    const fn into_bits(self) -> u8 {
+        self as u8
+    }
+
+    const fn from_bits(value: u8) -> Self {
+        match value {
+            0 => ExplanationKind::UnitPropagation,
+            1 => ExplanationKind::ExtendedUnitPropagation,
+            2 => ExplanationKind::ExtendedPropagation,
+            _ => ExplanationKind::IntervalRemoval,
+        }
+    }
 }
 
 /// [`PropagatorConstructor`] for constructing a new instance of the [`NogoodPropagator`] with the
@@ -509,6 +543,7 @@ impl Propagator for NogoodPropagator {
                             &mut self.statistics,
                             Some(watcher.nogood_id),
                             &self.domain_description,
+                            self.parameters.interval_literal_min_run_length,
                         )?;
                     }
                     PropagationMode::UnitPropagation => {
@@ -519,6 +554,7 @@ impl Propagator for NogoodPropagator {
                             watcher.nogood_id,
                             &mut self.statistics,
                             &mut self.domain_description,
+                            self.parameters.interval_literal_min_run_length,
                         )?;
                     }
                 }
@@ -562,7 +598,7 @@ impl Propagator for NogoodPropagator {
         let id = reason.nogood_id();
         self.temp_nogood_reason.clear();
 
-        let result = if reason.explains_extended_propagation() {
+        let result = if reason.kind() != ExplanationKind::UnitPropagation {
             // The lazy explanations explains a propagation using extended nogood propagation.
             let nogood = &self.nogood_predicates.get_nogood(id);
             let info_id = self.nogood_predicates.get_nogood_index(&id);
@@ -572,7 +608,7 @@ impl Propagator for NogoodPropagator {
             let rhs = predicate_to_be_explained.get_right_hand_side();
             let propagated_domain = predicate_to_be_explained.get_domain();
 
-            if reason.is_extended_unit_propagation() {
+            if reason.kind() == ExplanationKind::ExtendedUnitPropagation {
                 let propagating_predicate_id =
                     PredicateId::create_from_index(reason.unit_propagation_index() as usize);
 
@@ -583,6 +619,22 @@ impl Propagator for NogoodPropagator {
                         .filter(|&&predicate_id| predicate_id != propagating_predicate_id)
                         .map(|&predicate_id| context.get_predicate(predicate_id)),
                 );
+            } else if reason.kind() == ExplanationKind::IntervalRemoval {
+                // The interval literal is falsified since the predicates over the other variables
+                // are true; as for the `NotEqual` case below, the predicates over the variable from
+                // which the interval is removed are not part of the explanation.
+                let interval_domain = context
+                    .get_predicate(PredicateId::create_from_index(
+                        reason.unit_propagation_index() as usize,
+                    ))
+                    .get_domain();
+
+                self.temp_nogood_reason
+                    .extend(nogood.iter().filter_map(|predicate_id| {
+                        let predicate = context.get_predicate(*predicate_id);
+
+                        (predicate.get_domain() != interval_domain).then_some(predicate)
+                    }));
             } else {
                 match predicate_to_be_explained.get_predicate_type() {
                     PredicateType::UpperBound => {
@@ -720,6 +772,10 @@ impl NogoodPropagator {
     /// For this nogood to be satisfied, we can see that [x <= 5] \/ [x >= 16] \/ [x == 12].
     /// Based on this reasoning, we can remove the values {6, 7, 8, 9, 10, 11, 13, 14, 15} from the
     /// domain of `x`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shares the state of the extended nogood propagation"
+    )]
     pub(crate) fn extended_nogood_propagation(
         context: &mut PropagationContext,
         nogood: &[PredicateId],
@@ -728,6 +784,7 @@ impl NogoodPropagator {
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
         domain_description: &mut DomainDescription,
+        interval_literal_min_run_length: Option<usize>,
     ) -> Result<(), Conflict> {
         let is_falsified = get_domain_info(context, nogood, propagated_domain, domain_description);
 
@@ -746,6 +803,7 @@ impl NogoodPropagator {
             statistics,
             nogood_id,
             domain_description,
+            interval_literal_min_run_length,
         )
     }
 
@@ -765,6 +823,7 @@ impl NogoodPropagator {
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
         domain_description: &DomainDescription,
+        interval_literal_min_run_length: Option<usize>,
     ) -> Result<(), Conflict> {
         statistics
             .extended_propagation_statistics
@@ -818,8 +877,7 @@ impl NogoodPropagator {
                 Reason::DynamicLazy(
                     LazyNogoodExplanation::new()
                         .with_nogood_id(nogood_id)
-                        .with_explains_extended_propagation(true)
-                        .with_is_extended_unit_propagation(true)
+                        .with_kind(ExplanationKind::ExtendedUnitPropagation)
                         .with_unit_propagation_index(last_describing_predicate_id.id)
                         .into(),
                 )
@@ -917,7 +975,7 @@ impl NogoodPropagator {
                     Reason::DynamicLazy(
                         LazyNogoodExplanation::new()
                             .with_nogood_id(nogood_id)
-                            .with_explains_extended_propagation(true)
+                            .with_kind(ExplanationKind::ExtendedPropagation)
                             .into(),
                     )
                 } else {
@@ -986,7 +1044,7 @@ impl NogoodPropagator {
                     Reason::DynamicLazy(
                         LazyNogoodExplanation::new()
                             .with_nogood_id(nogood_id)
-                            .with_explains_extended_propagation(true)
+                            .with_kind(ExplanationKind::ExtendedPropagation)
                             .into(),
                     )
                 } else {
@@ -1061,62 +1119,60 @@ impl NogoodPropagator {
         // two consecutive exceptions is removed as a single range; the values in a gap which are
         // not in the domain anymore are skipped.
         //
-        // Since the exceptions are sorted and contain no duplicates (see
-        // `DomainDescription::complete`), we start from the first exception in the range rather
-        // than going over all of them.
-        let first_exception_index = exceptions.partition_point(|&exception| exception < lb);
-        let mut gap_start = lb;
-        for gap_end in exceptions[first_exception_index..]
-            .iter()
-            .take_while(|&&exception| exception <= ub)
-            .map(|exception| exception - 1)
-            .chain(std::iter::once(ub))
-        {
-            if gap_start <= gap_end {
-                // The reason consists of:
-                // 1) All predicates which reason over a different domain than the propagated
-                //    predicate (which are all guaranteed to be satisfied)
-                let reason = if let Some(nogood_id) = nogood_id {
-                    Reason::DynamicLazy(
-                        LazyNogoodExplanation::new()
-                            .with_nogood_id(nogood_id)
-                            .with_explains_extended_propagation(true)
-                            .into(),
-                    )
-                } else {
-                    (
-                        nogood
-                            .iter()
-                            .filter_map(|predicate_id| {
-                                let predicate = context.get_predicate(*predicate_id);
+        // Interval literals are only used for nogoods which are stored (such that the
+        // explanation can be lazy) and outside of the root (where they would not shorten any
+        // learned nogood).
+        let interval_literal_min_run_length = interval_literal_min_run_length
+            .filter(|_| nogood_id.is_some() && context.get_checkpoint() > 0);
 
-                                (predicate.get_domain() != propagated_domain).then_some(predicate)
-                            })
-                            .collect::<PropositionalConjunction>(),
-                        inference_code,
-                    )
-                        .into()
-                };
-
-                let num_trail_entries_before = context.trail_position();
-                let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
-                if result.is_err() {
-                    statistics
-                        .extended_propagation_statistics
-                        .num_variables_propagated += 1;
+        // When interval literals are used, the gaps are determined by the nogood rather than the
+        // current domain, such that the same gap always leads to the same interval literal.
+        //
+        // The explanation of falsifying an interval literal consists of the predicates over the
+        // other domains, so a gap should only contain values for which *all* predicates over
+        // `propagated_domain` in the nogood hold, including those which are already satisfied
+        // (which are not part of the description). The values which are excluded by this are
+        // not in the domain, so they would not be removed anyway.
+        let all_exceptions: Vec<i32>;
+        let (exceptions, lb, ub) = if interval_literal_min_run_length.is_some() {
+            let (mut gaps_lower_bound, mut gaps_upper_bound) = (lb, ub);
+            let mut nogood_exceptions = Vec::new();
+            for predicate_id in nogood {
+                let predicate = context.get_predicate(*predicate_id);
+                if predicate.get_domain() != propagated_domain {
+                    continue;
                 }
-                result?;
-
-                if context.trail_position() > num_trail_entries_before {
-                    propagated = true;
-                    statistics
-                        .extended_propagation_statistics
-                        .num_extended_disequality_propagations += 1;
+                let rhs = predicate.get_right_hand_side();
+                match predicate.get_predicate_type() {
+                    PredicateType::LowerBound => gaps_lower_bound = gaps_lower_bound.max(rhs),
+                    PredicateType::UpperBound => gaps_upper_bound = gaps_upper_bound.min(rhs),
+                    PredicateType::NotEqual => nogood_exceptions.push(rhs),
+                    PredicateType::Equal => {
+                        gaps_lower_bound = gaps_lower_bound.max(rhs);
+                        gaps_upper_bound = gaps_upper_bound.min(rhs);
+                    }
                 }
             }
+            nogood_exceptions.sort_unstable();
+            nogood_exceptions.dedup();
+            all_exceptions = nogood_exceptions;
+            (&all_exceptions[..], gaps_lower_bound, gaps_upper_bound)
+        } else {
+            (&exceptions[..], lb, ub)
+        };
 
-            // The next gap starts after the exception.
-            gap_start = gap_end + 2;
+        for gap in gaps_between_exceptions(exceptions, lb, ub) {
+            propagated |= Self::remove_gap(
+                context,
+                nogood,
+                propagated_domain,
+                gap,
+                domain_description.last_describing_predicate_id,
+                inference_code,
+                statistics,
+                nogood_id,
+                interval_literal_min_run_length,
+            )?;
         }
 
         if propagated {
@@ -1126,6 +1182,110 @@ impl NogoodPropagator {
         }
 
         Ok(())
+    }
+
+    /// Removes the values in `gap` (except for those which are already not in the domain) from
+    /// `propagated_domain` as part of extended nogood propagation; returns whether any value was
+    /// removed.
+    ///
+    /// If `interval_literal_min_run_length` is provided and enough values are removed, then the
+    /// gap is removed by falsifying the interval literal `[propagated_domain in gap]` (see
+    /// [`LearningOptions::interval_literal_min_run_length`]). Otherwise the gap is removed as a
+    /// single range.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shares the state of the extended nogood propagation"
+    )]
+    fn remove_gap(
+        context: &mut PropagationContext,
+        nogood: &[PredicateId],
+        propagated_domain: DomainId,
+        (gap_start, gap_end): (i32, i32),
+        last_describing_predicate_id: Option<PredicateId>,
+        inference_code: &InferenceCode,
+        statistics: &mut NogoodPropagatorStatistics,
+        nogood_id: Option<NogoodId>,
+        interval_literal_min_run_length: Option<usize>,
+    ) -> Result<bool, Conflict> {
+        if let Some(nogood_id) = nogood_id
+            && let Some(min_run_length) = interval_literal_min_run_length
+        {
+            let num_values_to_remove = (gap_start..=gap_end)
+                .filter(|&value| context.contains(&propagated_domain, value))
+                .count();
+            if num_values_to_remove == 0 {
+                return Ok(false);
+            }
+
+            if num_values_to_remove >= min_run_length.max(2) {
+                statistics
+                    .extended_propagation_statistics
+                    .num_extended_interval_literal_propagations += 1;
+
+                let describing_predicate_id = last_describing_predicate_id
+                    .expect("Expected a predicate describing the domain");
+                let literal = context.interval_literal(propagated_domain, gap_start, gap_end);
+                let reason = Reason::DynamicLazy(
+                    LazyNogoodExplanation::new()
+                        .with_nogood_id(nogood_id)
+                        .with_kind(ExplanationKind::IntervalRemoval)
+                        .with_unit_propagation_index(describing_predicate_id.id)
+                        .into(),
+                );
+
+                let result = context.post(literal.get_false_predicate(), reason);
+                if result.is_err() {
+                    statistics
+                        .extended_propagation_statistics
+                        .num_variables_propagated += 1;
+                }
+                result?;
+
+                return Ok(true);
+            }
+        }
+
+        // The reason consists of all predicates which reason over a different domain than the
+        // propagated predicate (which are all guaranteed to be satisfied)
+        let reason = if let Some(nogood_id) = nogood_id {
+            Reason::DynamicLazy(
+                LazyNogoodExplanation::new()
+                    .with_nogood_id(nogood_id)
+                    .with_kind(ExplanationKind::ExtendedPropagation)
+                    .into(),
+            )
+        } else {
+            (
+                nogood
+                    .iter()
+                    .filter_map(|predicate_id| {
+                        let predicate = context.get_predicate(*predicate_id);
+
+                        (predicate.get_domain() != propagated_domain).then_some(predicate)
+                    })
+                    .collect::<PropositionalConjunction>(),
+                inference_code,
+            )
+                .into()
+        };
+
+        let num_trail_entries_before = context.trail_position();
+        let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
+        if result.is_err() {
+            statistics
+                .extended_propagation_statistics
+                .num_variables_propagated += 1;
+        }
+        result?;
+
+        if context.trail_position() > num_trail_entries_before {
+            statistics
+                .extended_propagation_statistics
+                .num_extended_disequality_propagations += 1;
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     /// Adds a nogood which has been learned during search.
@@ -1200,6 +1360,7 @@ impl NogoodPropagator {
                 nogood_id,
                 &mut self.statistics,
                 &mut self.domain_description,
+                self.parameters.interval_literal_min_run_length,
             )
             .expect("Asserting nogood cannot fail");
 
@@ -1474,6 +1635,30 @@ impl DomainDescription {
         self.exceptions.sort_unstable();
         self.exceptions.dedup();
     }
+}
+
+/// Returns the maximal ranges within `[lower_bound, upper_bound]` which do not contain any of the
+/// provided `exceptions`, which should be strictly increasing.
+///
+/// Rather than going over all exceptions, it starts from the first exception in the range.
+fn gaps_between_exceptions(
+    exceptions: &[i32],
+    lower_bound: i32,
+    upper_bound: i32,
+) -> impl Iterator<Item = (i32, i32)> + '_ {
+    let first_exception_index = exceptions.partition_point(|&exception| exception < lower_bound);
+    let mut gap_start = lower_bound;
+    exceptions[first_exception_index..]
+        .iter()
+        .take_while(move |&&exception| exception <= upper_bound)
+        .map(|exception| exception - 1)
+        .chain(std::iter::once(upper_bound))
+        .filter_map(move |gap_end| {
+            let gap = (gap_start <= gap_end).then_some((gap_start, gap_end));
+            // The next gap starts after the exception.
+            gap_start = gap_end + 2;
+            gap
+        })
 }
 
 /// Fills `domain_description` with the unassigned predicates concerning the provided domain and
@@ -2177,6 +2362,7 @@ impl NogoodPropagator {
                         &mut NogoodPropagatorStatistics::default(),
                         Some(nogood_id),
                         &mut DomainDescription::default(),
+                        self.parameters.interval_literal_min_run_length,
                     )?;
                 }
             }
@@ -2329,7 +2515,9 @@ mod tests {
     use crate::propagators::nogoods::NogoodChecker;
     use crate::propagators::nogoods::NogoodPropagatorConstructor;
     use crate::propagators::nogoods::PropagationMode;
+    use crate::state::CurrentNogood;
     use crate::state::State;
+    use crate::variables::DomainId;
 
     #[test]
     fn ternary_nogood_propagate() {
@@ -2606,5 +2794,148 @@ mod tests {
 
         assert_eq!(state.upper_bound(x), 3);
         assert!((0..=3).all(|value| state.contains(x, value)));
+    }
+
+    /// Adds the nogood `[x >= 2] /\ [x <= 8] /\ [x != 5] /\ [y == 1]` and posts `[y == 1]` at
+    /// checkpoint 1, using interval literals for runs of at least `min_run_length` values.
+    ///
+    /// Extended nogood propagation then removes the runs `[2, 4]` and `[6, 8]` from `x`.
+    fn propagate_nogood_with_runs(min_run_length: usize) -> (State, DomainId, DomainId) {
+        let mut state = State::default();
+        let nogood_handle = state.add_propagator(NogoodPropagatorConstructor::new(
+            0,
+            LearningOptions {
+                interval_literal_min_run_length: Some(min_run_length),
+                ..Default::default()
+            },
+            PropagationMode::ExtendedNogoodPropagation,
+            Priority::High,
+        ));
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 1, None);
+
+        let nogood = vec![
+            predicate!(x >= 2),
+            predicate!(x <= 8),
+            predicate!(x != 5),
+            predicate!(y == 1),
+        ];
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = state.add_inference_checker(
+            constraint_tag,
+            NogoodLabel,
+            NogoodChecker {
+                nogood: nogood.clone().into(),
+            },
+        );
+        let (nogood_propagator, mut context) = state.get_propagator_mut_with_context(nogood_handle);
+        nogood_propagator
+            .expect("the handle refers to the nogood propagator")
+            .add_nogood(nogood, inference_code, &mut context);
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        state.new_checkpoint();
+        let _ = state
+            .post(predicate!(y == 1))
+            .expect("the value is in the domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        (state, x, y)
+    }
+
+    #[test]
+    fn extended_propagation_removes_runs_with_interval_literals() {
+        let (mut state, x, y) = propagate_nogood_with_runs(2);
+
+        assert_eq!(state.interval_literals.num_definitions(), 2);
+        for (lower_bound, upper_bound) in [(2, 4), (6, 8)] {
+            let literal =
+                state
+                    .get_propagation_context()
+                    .interval_literal(x, lower_bound, upper_bound);
+            assert_eq!(state.get_literal_value(literal), Some(false));
+
+            // The explanation consists of the predicates over the other variables.
+            let mut reason = vec![];
+            let _ = state.get_propagation_reason(
+                literal.get_false_predicate(),
+                &mut reason,
+                CurrentNogood::empty(),
+            );
+            assert!(!reason.is_empty());
+            assert!(reason.iter().all(|predicate| predicate.get_domain() == y));
+        }
+
+        assert!(
+            (0..=10).all(|value| state.contains(x, value) == [0, 1, 5, 9, 10].contains(&value))
+        );
+    }
+
+    #[test]
+    fn extended_propagation_removes_short_runs_value_by_value() {
+        let (state, x, _) = propagate_nogood_with_runs(4);
+
+        assert_eq!(state.interval_literals.num_definitions(), 0);
+        assert!(
+            (0..=10).all(|value| state.contains(x, value) == [0, 1, 5, 9, 10].contains(&value))
+        );
+    }
+
+    /// An exception which is already true when the nogood propagates should still split the
+    /// runs: falsifying `[x in [2, 8]]` would not be explained by the predicates over the other
+    /// variables, since the nogood does not exclude `x = 5`.
+    #[test]
+    fn satisfied_exception_splits_runs() {
+        let mut state = State::default();
+        let nogood_handle = state.add_propagator(NogoodPropagatorConstructor::new(
+            0,
+            LearningOptions {
+                interval_literal_min_run_length: Some(2),
+                ..Default::default()
+            },
+            PropagationMode::ExtendedNogoodPropagation,
+            Priority::High,
+        ));
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 1, None);
+
+        let nogood = vec![
+            predicate!(x >= 2),
+            predicate!(x <= 8),
+            predicate!(x != 5),
+            predicate!(y == 1),
+        ];
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = state.add_inference_checker(
+            constraint_tag,
+            NogoodLabel,
+            NogoodChecker {
+                nogood: nogood.clone().into(),
+            },
+        );
+        let (nogood_propagator, mut context) = state.get_propagator_mut_with_context(nogood_handle);
+        nogood_propagator
+            .expect("the handle refers to the nogood propagator")
+            .add_nogood(nogood, inference_code, &mut context);
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x != 5)).expect("in the domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        state.new_checkpoint();
+        let _ = state.post(predicate!(y == 1)).expect("in the domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        assert_eq!(state.interval_literals.num_definitions(), 2);
+        for (lower_bound, upper_bound) in [(2, 4), (6, 8)] {
+            let literal =
+                state
+                    .get_propagation_context()
+                    .interval_literal(x, lower_bound, upper_bound);
+            assert_eq!(state.get_literal_value(literal), Some(false));
+        }
     }
 }

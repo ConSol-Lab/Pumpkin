@@ -143,6 +143,13 @@ impl State {
         log_statistic("failures", self.statistics.num_conflicts);
         log_statistic("propagations", self.statistics.num_propagators_called);
         log_statistic("nogoods", self.statistics.num_conflicts);
+        if self.interval_literals.handle().is_some() {
+            // Each interval literal is an extended resolution literal created during search.
+            log_statistic(
+                "numIntervalLiteralsCreated",
+                self.interval_literals.num_definitions(),
+            );
+        }
         if verbose {
             log_statistic(
                 "numAtomicConstraintsPropagated",

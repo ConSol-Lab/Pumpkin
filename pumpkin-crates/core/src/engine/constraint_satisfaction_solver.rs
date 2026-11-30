@@ -270,20 +270,35 @@ impl ConstraintSatisfactionSolver {
 impl ConstraintSatisfactionSolver {
     pub fn new(solver_options: SatisfactionSolverOptions) -> Self {
         let mut state = State::default();
+        let propagation_mode = match solver_options.analysis_mode {
+            ConflictResolverType::OneUIP | ConflictResolverType::AllDecision => {
+                PropagationMode::UnitPropagation
+            }
+            ConflictResolverType::ExtendedCPIP | ConflictResolverType::BoundsExtendedCPIP => {
+                PropagationMode::ExtendedNogoodPropagation
+            }
+            ConflictResolverType::NoLearning => PropagationMode::default(),
+        };
         let handle = state.add_propagator(NogoodPropagatorConstructor::new(
             (solver_options.memory_preallocated * 1_000_000) / size_of::<PredicateId>(),
             solver_options.learning_options,
-            match solver_options.analysis_mode {
-                ConflictResolverType::OneUIP | ConflictResolverType::AllDecision => {
-                    PropagationMode::UnitPropagation
-                }
-                ConflictResolverType::ExtendedCPIP | ConflictResolverType::BoundsExtendedCPIP => {
-                    PropagationMode::ExtendedNogoodPropagation
-                }
-                ConflictResolverType::NoLearning => PropagationMode::default(),
-            },
+            propagation_mode,
             solver_options.learning_options.nogood_propagator_priority,
         ));
+
+        // Interval literals are only created by extended nogood propagation.
+        if propagation_mode == PropagationMode::ExtendedNogoodPropagation
+            && solver_options
+                .learning_options
+                .interval_literal_min_run_length
+                .is_some()
+        {
+            assert!(
+                !solver_options.proof_log.is_logging_proof(),
+                "interval literals are not supported when logging a proof"
+            );
+            state.add_interval_definition_propagator();
+        }
 
         ConstraintSatisfactionSolver {
             solver_state: CSPSolverState::default(),
