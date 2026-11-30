@@ -41,6 +41,7 @@ use crate::propagation::store::PropagatorStore;
 use crate::pumpkin_assert_advanced;
 use crate::pumpkin_assert_eq_simple;
 use crate::pumpkin_assert_extreme;
+use crate::pumpkin_assert_moderate;
 use crate::pumpkin_assert_simple;
 use crate::results::SolutionReference;
 use crate::state::Conflict;
@@ -304,13 +305,31 @@ impl State {
     pub fn is_on_trail(&self, predicate: Predicate) -> bool {
         let trail_position = self.trail_position(predicate);
 
-        trail_position
-            .is_some_and(|trail_position| self.assignments.trail[trail_position].covers(predicate))
+        trail_position.is_some_and(|trail_position| self.is_on_trail_at(predicate, trail_position))
+    }
+
+    /// Returns whether the provided [`Predicate`] is explicitly on the trail, given that
+    /// `trail_position` is its trail position (see [`State::trail_position`]).
+    ///
+    /// This is the same as [`State::is_on_trail`], but it avoids looking up the trail position
+    /// again if it is already known.
+    pub fn is_on_trail_at(&self, predicate: Predicate, trail_position: usize) -> bool {
+        self.assignments.trail[trail_position].covers(predicate)
     }
 
     /// Returns whether the trail position of the provided [`Predicate`].
     pub fn trail_position(&self, predicate: Predicate) -> Option<usize> {
         self.assignments.get_trail_position(&predicate)
+    }
+
+    /// Returns the checkpoint and the trail position at which the provided [`Predicate`] became
+    /// true, or [`None`] if it is not true.
+    ///
+    /// This is the same as calling [`State::get_checkpoint_for_predicate`] and
+    /// [`State::trail_position`], but it only looks up the predicate once.
+    pub fn checkpoint_and_trail_position(&self, predicate: Predicate) -> Option<(usize, usize)> {
+        self.assignments
+            .get_checkpoint_and_trail_position(&predicate)
     }
 }
 
@@ -890,6 +909,28 @@ impl State {
         reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
         current_nogood: CurrentNogood<'_>,
     ) -> Option<InferenceCode> {
+        let trail_position = self
+            .assignments
+            .get_trail_position(&predicate)
+            .unwrap_or_else(|| panic!("The predicate {predicate:?} must be true during conflict analysis. Bounds were {},{}", self.lower_bound(predicate.get_domain()), self.upper_bound(predicate.get_domain())));
+
+        self.get_propagation_reason_at(predicate, trail_position, reason_buffer, current_nogood)
+    }
+
+    /// The same as [`State::get_propagation_reason`], given that `trail_position` is the trail
+    /// position of the provided [`Predicate`] (see [`State::trail_position`]); this avoids looking
+    /// up the trail position again if it is already known (e.g., during conflict analysis).
+    pub fn get_propagation_reason_at(
+        &mut self,
+        predicate: Predicate,
+        trail_position: usize,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+        current_nogood: CurrentNogood<'_>,
+    ) -> Option<InferenceCode> {
+        pumpkin_assert_moderate!(
+            self.assignments.get_trail_position(&predicate) == Some(trail_position)
+        );
+
         // TODO: this function could be put into the reason store
 
         // Note that this function can only be called with propagations, and never decision
@@ -905,14 +946,12 @@ impl State {
         // there would be only one predicate from the current checkpoint. For this
         // reason, it is safe to assume that in the following, that any input predicate is
         // indeed a propagated predicate.
-        if self.assignments.is_initial_bound(predicate) {
+        if self
+            .assignments
+            .is_initial_bound_at(predicate, trail_position)
+        {
             return None;
         }
-
-        let trail_position = self
-            .assignments
-            .get_trail_position(&predicate)
-            .unwrap_or_else(|| panic!("The predicate {predicate:?} must be true during conflict analysis. Bounds were {},{}", self.lower_bound(predicate.get_domain()), self.upper_bound(predicate.get_domain())));
 
         let trail_entry = self.assignments.get_trail_entry(trail_position);
 

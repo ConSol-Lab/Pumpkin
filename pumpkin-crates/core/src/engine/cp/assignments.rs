@@ -222,13 +222,17 @@ impl Assignments {
     }
 
     pub(crate) fn is_initial_bound(&self, predicate: Predicate) -> bool {
-        let domain_id = predicate.get_domain();
-
         let Some(trail_position) = self.get_trail_position(&predicate) else {
             return false;
         };
 
-        trail_position <= self.domains[domain_id].initial_bounds_below_trail
+        self.is_initial_bound_at(predicate, trail_position)
+    }
+
+    /// The same as [`Assignments::is_initial_bound`], given that `trail_position` is the trail
+    /// position of the (true) `predicate`; this avoids looking up the trail position again.
+    pub(crate) fn is_initial_bound_at(&self, predicate: Predicate, trail_position: usize) -> bool {
+        trail_position <= self.domains[predicate.get_domain()].initial_bounds_below_trail
     }
 }
 
@@ -387,6 +391,17 @@ impl Assignments {
         self.domains[predicate.get_domain()]
             .get_update_info(predicate)
             .map(|u| u.trail_position)
+    }
+
+    /// If the predicate is assigned true, returns the decision level and the trail position at
+    /// which it became true (using a single lookup). Otherwise returns None.
+    pub(crate) fn get_checkpoint_and_trail_position(
+        &self,
+        predicate: &Predicate,
+    ) -> Option<(usize, usize)> {
+        self.domains[predicate.get_domain()]
+            .get_update_info(predicate)
+            .map(|u| (u.checkpoint, u.trail_position))
     }
 
     /// If the predicate is assigned true, returns the decision level of the predicate.
