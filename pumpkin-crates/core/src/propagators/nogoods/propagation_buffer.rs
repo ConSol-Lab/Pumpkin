@@ -63,7 +63,7 @@ impl PropagationBuffer {
                     statistics,
                     None,
                     domain_description,
-                    // Buffered nogoods are not stored, so no interval literals are used.
+                    // Buffered nogoods are not stored, so no interval predicates are posted.
                     None,
                 )
             })

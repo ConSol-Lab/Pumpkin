@@ -286,18 +286,17 @@ impl ConstraintSatisfactionSolver {
             solver_options.learning_options.nogood_propagator_priority,
         ));
 
-        // Interval literals are only created by extended nogood propagation.
+        // Interval predicates are only posted by extended nogood propagation.
         if propagation_mode == PropagationMode::ExtendedNogoodPropagation
             && solver_options
                 .learning_options
-                .interval_literal_min_run_length
+                .interval_predicate_min_run_length
                 .is_some()
         {
             assert!(
                 !solver_options.proof_log.is_logging_proof(),
-                "interval literals are not supported when logging a proof"
+                "interval predicates are not supported when logging a proof"
             );
-            state.add_interval_definition_propagator();
         }
 
         ConstraintSatisfactionSolver {

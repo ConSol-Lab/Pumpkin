@@ -164,7 +164,7 @@ impl PropagationMode {
         nogood_id: NogoodId,
         statistics: &mut NogoodPropagatorStatistics,
         domain_description: &mut DomainDescription,
-        interval_literal_min_run_length: Option<usize>,
+        interval_predicate_min_run_length: Option<usize>,
     ) -> PropagationStatusCP {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
@@ -177,7 +177,7 @@ impl PropagationMode {
                     statistics,
                     Some(nogood_id),
                     domain_description,
-                    interval_literal_min_run_length,
+                    interval_predicate_min_run_length,
                 )?;
             }
             PropagationMode::UnitPropagation => {

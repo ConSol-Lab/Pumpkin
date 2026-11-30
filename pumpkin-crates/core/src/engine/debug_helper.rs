@@ -15,7 +15,6 @@ use crate::propagation::PropagationContext;
 use crate::propagation::Propagator;
 use crate::propagation::PropagatorId;
 use crate::propagation::store::PropagatorStore;
-use crate::propagators::interval_literals::IntervalLiterals;
 use crate::propagators::nogoods::NogoodPropagator;
 use crate::state::Conflict;
 
@@ -53,7 +52,6 @@ impl DebugHelper {
         assignments: &Assignments,
         propagators: &PropagatorStore,
         notification_engine: &NotificationEngine,
-        interval_literals: &IntervalLiterals,
     ) -> bool {
         let mut assignments_clone = assignments.clone();
         let mut trailed_values_clone = trailed_values.clone();
@@ -79,13 +77,11 @@ impl DebugHelper {
             let num_entries_on_trail_before_propagation = assignments_clone.num_trail_entries();
 
             let mut reason_store = Default::default();
-            let mut interval_literals_clone = interval_literals.clone();
             let context = PropagationContext::new(
                 &mut trailed_values_clone,
                 &mut assignments_clone,
                 &mut reason_store,
                 &mut notification_engine_clone,
-                &mut interval_literals_clone,
                 PropagatorId(propagator_id as u32),
             );
             let propagation_status_cp = propagator.propagate_from_scratch(context);
@@ -128,7 +124,6 @@ impl DebugHelper {
         propagator: &dyn Propagator,
         propagator_id: PropagatorId,
         notification_engine: &NotificationEngine,
-        interval_literals: &IntervalLiterals,
     ) -> bool {
         DebugHelper::debug_reported_propagations_reproduce_failure(
             trailed_values,
@@ -137,7 +132,6 @@ impl DebugHelper {
             propagator,
             propagator_id,
             notification_engine,
-            interval_literals,
         );
         true
     }
@@ -160,7 +154,6 @@ impl DebugHelper {
         reason_store: &ReasonStore,
         propagators: &mut PropagatorStore,
         notification_engine: &NotificationEngine,
-        interval_literals: &IntervalLiterals,
     ) -> bool {
         if propagators
             .as_propagator_handle::<NogoodPropagator>(propagator_id)
@@ -201,7 +194,6 @@ impl DebugHelper {
                     &propagators[propagator_id],
                     propagator_id,
                     notification_engine,
-                    interval_literals,
                 );
             }
         }
@@ -220,7 +212,6 @@ impl DebugHelper {
         propagator: &dyn Propagator,
         propagator_id: PropagatorId,
         notification_engine: &NotificationEngine,
-        interval_literals: &IntervalLiterals,
     ) -> bool {
         if propagator.name() == "NogoodPropagator" {
             return true;
@@ -275,13 +266,11 @@ impl DebugHelper {
             if adding_predicates_was_successful {
                 // Now propagate using the debug propagation method.
                 let mut reason_store = Default::default();
-                let mut interval_literals_clone = interval_literals.clone();
                 let context = PropagationContext::new(
                     &mut trailed_values_clone,
                     &mut assignments_clone,
                     &mut reason_store,
                     &mut notification_engine_clone,
-                    &mut interval_literals_clone,
                     propagator_id,
                 );
                 let debug_propagation_status_cp = propagator.propagate_from_scratch(context);
@@ -392,13 +381,11 @@ impl DebugHelper {
                 loop {
                     let num_predicates_before = assignments_clone.num_trail_entries();
 
-                    let mut interval_literals_clone = interval_literals.clone();
                     let context = PropagationContext::new(
                         &mut trailed_values_clone,
                         &mut assignments_clone,
                         &mut reason_store,
                         &mut notification_engine_clone,
-                        &mut interval_literals_clone,
                         propagator_id,
                     );
                     let debug_propagation_status_cp = propagator.propagate_from_scratch(context);
@@ -440,7 +427,6 @@ impl DebugHelper {
         propagator: &dyn Propagator,
         propagator_id: PropagatorId,
         notification_engine: &NotificationEngine,
-        interval_literals: &IntervalLiterals,
     ) {
         if propagator.name() == "NogoodPropagator" {
             return;
@@ -461,13 +447,11 @@ impl DebugHelper {
         if adding_predicates_was_successful {
             //  now propagate using the debug propagation method
             let mut reason_store = Default::default();
-            let mut interval_literals_clone = interval_literals.clone();
             let context = PropagationContext::new(
                 &mut trailed_values_clone,
                 &mut assignments_clone,
                 &mut reason_store,
                 &mut notification_engine_clone,
-                &mut interval_literals_clone,
                 propagator_id,
             );
             let debug_propagation_status_cp = propagator.propagate_from_scratch(context);

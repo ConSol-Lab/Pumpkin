@@ -25,7 +25,6 @@ mod tests {
     use crate::proof::InferenceCode;
     use crate::propagation::PropagationContext;
     use crate::propagation::PropagatorId;
-    use crate::propagators::interval_literals::IntervalLiterals;
 
     #[test]
     fn test_no_update_reason_store_if_no_update_lower_bound() {
@@ -37,13 +36,11 @@ mod tests {
         assert_eq!(reason_store.len(), 0);
         {
             let mut notification_engine = NotificationEngine::default();
-            let mut interval_literals = IntervalLiterals::default();
             let mut context = PropagationContext::new(
                 &mut trailed_values,
                 &mut assignments,
                 &mut reason_store,
                 &mut notification_engine,
-                &mut interval_literals,
                 PropagatorId(0),
             );
 
@@ -70,13 +67,11 @@ mod tests {
         assert_eq!(reason_store.len(), 0);
         {
             let mut notification_engine = NotificationEngine::default();
-            let mut interval_literals = IntervalLiterals::default();
             let mut context = PropagationContext::new(
                 &mut trailed_values,
                 &mut assignments,
                 &mut reason_store,
                 &mut notification_engine,
-                &mut interval_literals,
                 PropagatorId(0),
             );
 
@@ -103,13 +98,11 @@ mod tests {
         assert_eq!(reason_store.len(), 0);
         {
             let mut notification_engine = NotificationEngine::default();
-            let mut interval_literals = IntervalLiterals::default();
             let mut context = PropagationContext::new(
                 &mut trailed_values,
                 &mut assignments,
                 &mut reason_store,
                 &mut notification_engine,
-                &mut interval_literals,
                 PropagatorId(0),
             );
 

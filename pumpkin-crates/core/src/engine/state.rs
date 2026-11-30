@@ -38,9 +38,6 @@ use crate::propagation::PropagatorId;
 use crate::propagation::PropagatorSpec;
 use crate::propagation::PropagatorVarId;
 use crate::propagation::store::PropagatorStore;
-use crate::propagators::interval_literals::IntervalDefinitionPropagatorConstructor;
-use crate::propagators::interval_literals::IntervalLiteralDefinition;
-use crate::propagators::interval_literals::IntervalLiterals;
 use crate::pumpkin_assert_advanced;
 use crate::pumpkin_assert_eq_simple;
 use crate::pumpkin_assert_extreme;
@@ -81,7 +78,6 @@ pub struct State {
     /// and/or the polarity [Predicate]s
     pub(crate) notification_engine: NotificationEngine,
     /// The extension literals of the form `[x in [a, b]]` which can be created during search.
-    pub(crate) interval_literals: IntervalLiterals,
 
     /// The [`ConstraintTag`]s generated for this proof.
     pub(crate) constraint_tags: KeyGenerator<ConstraintTag>,
@@ -117,7 +113,6 @@ impl Default for State {
             propagators: PropagatorStore::default(),
             reason_store: ReasonStore::default(),
             notification_engine: NotificationEngine::default(),
-            interval_literals: IntervalLiterals::default(),
             statistics: StateStatistics::default(),
             constraint_tags: KeyGenerator::default(),
             checkers: CheckerStore::default(),
@@ -143,13 +138,6 @@ impl State {
         log_statistic("failures", self.statistics.num_conflicts);
         log_statistic("propagations", self.statistics.num_propagators_called);
         log_statistic("nogoods", self.statistics.num_conflicts);
-        if self.interval_literals.handle().is_some() {
-            // Each interval literal is an extended resolution literal created during search.
-            log_statistic(
-                "numIntervalLiteralsCreated",
-                self.interval_literals.num_definitions(),
-            );
-        }
         if verbose {
             log_statistic(
                 "numAtomicConstraintsPropagated",
@@ -247,22 +235,6 @@ impl State {
     /// See [`State::new_extension_variable`].
     pub fn new_extension_literal(&mut self, name: Option<Arc<str>>) -> Literal {
         Literal::new(self.new_extension_variable(0, 1, name))
-    }
-
-    /// Adds the propagator enforcing the definitions of interval literals (see
-    /// [`PropagationContext::interval_literal`]). Does nothing if it was already added.
-    ///
-    /// Interval literals are not supported by proof logging.
-    pub fn add_interval_definition_propagator(&mut self) {
-        if self.interval_literals.handle().is_some() {
-            return;
-        }
-
-        let inference_code =
-            InferenceCode::new(self.new_constraint_tag(), IntervalLiteralDefinition);
-        let handle =
-            self.add_propagator(IntervalDefinitionPropagatorConstructor { inference_code });
-        self.interval_literals.set_propagator(handle);
     }
 
     /// Creates a new sparse domain with the given values.
@@ -535,7 +507,6 @@ impl State {
                 &mut self.assignments,
                 &mut self.reason_store,
                 &mut self.notification_engine,
-                &mut self.interval_literals,
                 handle.propagator_id(),
             ),
         )
@@ -679,11 +650,7 @@ impl State {
         //      + allow incremental synchronisation
         //      + only call the subset of propagators that were notified since last backtrack
         for propagator in self.propagators.iter_propagators_mut() {
-            let mut context = NotificationContext::new(
-                &mut self.trailed_values,
-                &self.assignments,
-                &self.interval_literals,
-            );
+            let mut context = NotificationContext::new(&mut self.trailed_values, &self.assignments);
 
             propagator.synchronise(context.reborrow());
         }
@@ -738,7 +705,6 @@ impl State {
                 &mut self.assignments,
                 &mut self.reason_store,
                 &mut self.notification_engine,
-                &mut self.interval_literals,
                 propagator_id,
             );
             propagator.propagate(context)
@@ -756,7 +722,6 @@ impl State {
                         &mut self.trailed_values,
                         &mut self.propagators,
                         &mut self.propagator_queue,
-                        &self.interval_literals,
                     );
                 pumpkin_assert_extreme!(
                     DebugHelper::debug_check_propagations(
@@ -767,7 +732,6 @@ impl State {
                         &self.reason_store,
                         &mut self.propagators,
                         &self.notification_engine,
-                        &self.interval_literals
                     ),
                     "Checking the propagations performed by the propagator led to inconsistencies!"
                 );
@@ -785,7 +749,6 @@ impl State {
                         &self.propagators[propagator_id],
                         propagator_id,
                         &self.notification_engine,
-                        &self.interval_literals
                     ));
                 }
 
@@ -850,32 +813,6 @@ impl State {
         }
     }
 
-    /// Moves the definitions in the definitions queue of the interval definition propagator which
-    /// require propagation to the regular propagation queue.
-    ///
-    /// Returns true if the propagator was enqueued.
-    fn enqueue_interval_definitions_requiring_propagation(&mut self) -> bool {
-        let Some(handle) = self.interval_literals.handle() else {
-            return false;
-        };
-
-        let propagator = self
-            .propagators
-            .get_propagator_mut(handle)
-            .expect("the handle refers to the interval definition propagator");
-        if !propagator.move_definitions_requiring_propagation_to_pending(
-            &self.assignments,
-            &self.interval_literals,
-        ) {
-            return false;
-        }
-
-        let priority = propagator.priority();
-        self.propagator_queue
-            .enqueue_propagator(handle.propagator_id(), priority);
-        true
-    }
-
     /// Performs fixed-point propagation using the propagators defined in the [`State`].
     ///
     /// The posted [`Predicate`]s (using [`State::post`]) and added propagators (using
@@ -897,21 +834,11 @@ impl State {
                 &mut self.trailed_values,
                 &mut self.propagators,
                 &mut self.propagator_queue,
-                &self.interval_literals,
             );
 
         // Keep propagating until there are unprocessed propagators, or a conflict is detected.
-        //
-        // At a fixed point, interval definitions which could have missed a propagation are
-        // propagated again if they require propagation.
-        loop {
-            while let Some(propagator_id) = self.propagator_queue.pop() {
-                self.propagate_by_id(propagator_id)?;
-            }
-
-            if !self.enqueue_interval_definitions_requiring_propagation() {
-                break;
-            }
+        while let Some(propagator_id) = self.propagator_queue.pop() {
+            self.propagate_by_id(propagator_id)?;
         }
 
         // Only check fixed point propagation if there was no reported conflict,
@@ -921,7 +848,6 @@ impl State {
             &self.assignments,
             &self.propagators,
             &self.notification_engine,
-            &self.interval_literals
         ));
 
         Ok(())
@@ -937,35 +863,24 @@ impl State {
         consequent: Option<Predicate>,
         inference_code: &InferenceCode,
     ) {
-        // Checkers do not know the meaning of interval literals and interval predicates, so every
-        // premise is rewritten into the predicates over single values which it implies (other
-        // predicates are kept as they are). Such a consequent does not correspond to a single
-        // predicate after rewriting, so its negation is added to the premises instead and the
-        // inference is checked as a conflict.
-        let expand = |predicate: Predicate| {
-            self.interval_literals
-                .expand(predicate)
-                .into_iter()
-                .flat_map(|predicate| self.assignments.expand_interval_predicate(predicate))
-        };
+        // Checkers do not know the meaning of interval predicates, so every premise is rewritten
+        // into the predicates over single values which are equivalent to it (other predicates are
+        // kept as they are). Such a consequent does not correspond to a single predicate after
+        // rewriting, so its negation is added to the premises instead and the inference is checked
+        // as a conflict.
+        let expand = |predicate: Predicate| self.assignments.expand_interval_predicate(predicate);
         let mut premises: Vec<_> = premises.into_iter().flat_map(expand).collect();
         let consequent = match consequent {
-            Some(consequent)
-                if consequent.is_interval_predicate()
-                    || self
-                        .interval_literals
-                        .definition_of(consequent.get_domain())
-                        .is_some() =>
-            {
+            Some(consequent) if consequent.is_interval_predicate() => {
                 premises.extend(expand(!consequent));
                 None
             }
             consequent => consequent,
         };
 
-        // Without interval literals, the premises are true on the trail and therefore consistent.
-        // After rewriting they can be mutually exclusive (e.g., for the definitions of interval
-        // literals), in which case the inference trivially holds.
+        // The premises are true on the trail and therefore consistent. After adding the negated
+        // consequent they can be mutually exclusive (e.g., if a premise implies an interval
+        // predicate which is the consequent), in which case the inference trivially holds.
         let Ok(variable_state) =
             VariableState::prepare_for_conflict_check(premises.iter().copied(), consequent)
         else {
@@ -1444,7 +1359,6 @@ impl State {
             &mut self.assignments,
             &mut self.reason_store,
             &mut self.notification_engine,
-            &mut self.interval_literals,
             PropagatorId(0),
         )
     }
@@ -1642,7 +1556,6 @@ mod tests {
             &mut state.assignments,
             &mut state.reason_store,
             &mut state.notification_engine,
-            &mut state.interval_literals,
             PropagatorId::create_from_index(0),
         );
         // The values -9..=-3 of -2 * x correspond to the values 2..=4 of x.
@@ -1731,26 +1644,25 @@ mod tests {
         assert_eq!(state.get_literal_value(literal), None);
     }
 
-    /// The nogood `[y == 1] /\ [x >= 3] /\ [x <= 8]` together with the interval literal
-    /// `l <-> [x in [lower_bound, upper_bound]]`, where the nogood checker is registered for the
+    /// The nogood `[y == 1] /\ [x >= 3] /\ [x <= 8]` together with the interval predicate
+    /// `[x not in [lower_bound, upper_bound]]`, where the nogood checker is registered for the
     /// returned inference code.
     #[cfg(feature = "check-propagations")]
-    fn nogood_with_interval_literal(
+    fn nogood_with_interval_predicate(
         lower_bound: i32,
         upper_bound: i32,
     ) -> (
         State,
         crate::variables::DomainId,
-        crate::variables::Literal,
+        crate::predicates::Predicate,
         InferenceCode,
     ) {
         let mut state = State::default();
-        state.add_interval_definition_propagator();
         let x = state.new_interval_variable(0, 10, None);
         let y = state.new_interval_variable(0, 10, None);
-        let literal = state
-            .get_propagation_context()
-            .interval_literal(x, lower_bound, upper_bound);
+        let not_in = state
+            .assignments
+            .not_in_interval_predicate(x, lower_bound, upper_bound);
 
         let constraint_tag = state.new_constraint_tag();
         let inference_code = state.add_inference_checker(
@@ -1761,44 +1673,32 @@ mod tests {
             },
         );
 
-        (state, y, literal, inference_code)
+        (state, y, not_in, inference_code)
     }
 
     #[test]
     #[cfg(feature = "check-propagations")]
-    fn checker_accepts_interval_literal_as_consequent() {
-        let (state, y, literal, inference_code) = nogood_with_interval_literal(3, 5);
+    fn checker_accepts_interval_predicate_as_consequent() {
+        let (state, y, not_in, inference_code) = nogood_with_interval_predicate(3, 5);
 
-        state.run_checker(
-            [predicate![y == 1]],
-            Some(literal.get_false_predicate()),
-            &inference_code,
-        );
+        state.run_checker([predicate![y == 1]], Some(not_in), &inference_code);
     }
 
     #[test]
     #[cfg(feature = "check-propagations")]
     #[should_panic(expected = "fails on inference")]
-    fn checker_rejects_interval_literal_not_implied_by_nogood() {
+    fn checker_rejects_interval_predicate_not_implied_by_nogood() {
         // The value 2 is not excluded by the nogood.
-        let (state, y, literal, inference_code) = nogood_with_interval_literal(2, 5);
+        let (state, y, not_in, inference_code) = nogood_with_interval_predicate(2, 5);
 
-        state.run_checker(
-            [predicate![y == 1]],
-            Some(literal.get_false_predicate()),
-            &inference_code,
-        );
+        state.run_checker([predicate![y == 1]], Some(not_in), &inference_code);
     }
 
     #[test]
     #[cfg(feature = "check-propagations")]
-    fn checker_accepts_interval_literal_as_premise() {
-        let (state, y, literal, inference_code) = nogood_with_interval_literal(3, 5);
+    fn checker_accepts_interval_predicate_as_premise() {
+        let (state, y, not_in, inference_code) = nogood_with_interval_predicate(3, 5);
 
-        state.run_checker(
-            [literal.get_true_predicate()],
-            Some(predicate![y != 1]),
-            &inference_code,
-        );
+        state.run_checker([!not_in], Some(predicate![y != 1]), &inference_code);
     }
 }

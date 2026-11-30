@@ -355,21 +355,21 @@ struct Args {
     )]
     nogood_propagator_priority: Priority,
 
-    /// Removes intervals of at least this many values (minimum 2) by falsifying a single interval
-    /// literal `[x in [a, b]]`, created during search, rather than by removing each value
-    /// separately when performing extended nogood propagation.
+    /// Removes intervals of at least this many values (minimum 2) by posting the interval
+    /// predicate `[x not in [a, b]]` when performing extended nogood propagation; learned nogoods
+    /// can then contain such interval predicates instead of the predicates over their values.
     ///
     /// Only has an effect with the "extended-cpip" and "bounds-extended-cpip" conflict resolvers.
     /// Cannot be combined with proof logging.
     #[arg(
         help_heading = "Conflict Analysis",
-        long = "interval-literal-min-run-length",
+        long = "interval-predicate-min-run-length",
         verbatim_doc_comment,
         value_name = "usize",
         value_parser = clap::value_parser!(u64).range(2..),
         conflicts_with = "proof_path"
     )]
-    interval_literal_min_run_length: Option<u64>,
+    interval_predicate_min_run_length: Option<u64>,
 
     /// Determines that no restarts are allowed by the solver.
     #[arg(
@@ -784,8 +784,8 @@ fn run() -> PumpkinResult<()> {
         lbd_threshold_high: args.learning_high_lbd_threshold,
         activity_bump_increment: 1.0,
         nogood_propagator_priority: args.nogood_propagator_priority,
-        interval_literal_min_run_length: args
-            .interval_literal_min_run_length
+        interval_predicate_min_run_length: args
+            .interval_predicate_min_run_length
             .map(|length| length as usize),
     };
 

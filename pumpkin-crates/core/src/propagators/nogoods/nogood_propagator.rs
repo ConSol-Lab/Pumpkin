@@ -123,9 +123,9 @@ create_statistics_struct!(
         num_extended_upper_bound_propagations: usize,
         /// Records the number of disequalities propagated by extended nogood propagation.
         num_extended_disequality_propagations: usize,
-        /// Records the number of intervals removed by extended nogood propagation by falsifying an
-        /// interval literal.
-        num_extended_interval_literal_propagations: usize,
+        /// Records the number of intervals removed by extended nogood propagation by posting an
+        /// interval predicate.
+        num_extended_interval_predicate_propagations: usize,
         /// The average number of [`Predicate`]s describing the propagated domain when performing
         /// extended nogood propagation.
         average_num_predicates_describing_domain_when_propagating_extended: CumulativeMovingAverage<usize>
@@ -550,7 +550,7 @@ impl Propagator for NogoodPropagator {
                             &mut self.statistics,
                             Some(watcher.nogood_id),
                             &self.domain_description,
-                            self.parameters.interval_literal_min_run_length,
+                            self.parameters.interval_predicate_min_run_length,
                         )?;
                     }
                     PropagationMode::UnitPropagation => {
@@ -561,7 +561,7 @@ impl Propagator for NogoodPropagator {
                             watcher.nogood_id,
                             &mut self.statistics,
                             &mut self.domain_description,
-                            self.parameters.interval_literal_min_run_length,
+                            self.parameters.interval_predicate_min_run_length,
                         )?;
                     }
                 }
@@ -627,7 +627,7 @@ impl Propagator for NogoodPropagator {
                         .map(|&predicate_id| context.get_predicate(predicate_id)),
                 );
             } else if reason.kind() == ExplanationKind::IntervalRemoval {
-                // The interval literal is falsified since the predicates over the other variables
+                // The interval predicate is posted since the predicates over the other variables
                 // are true; as for the `NotEqual` case below, the predicates over the variable from
                 // which the interval is removed are not part of the explanation.
                 let interval_domain = context
@@ -798,7 +798,7 @@ impl NogoodPropagator {
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
         domain_description: &mut DomainDescription,
-        interval_literal_min_run_length: Option<usize>,
+        interval_predicate_min_run_length: Option<usize>,
     ) -> Result<(), Conflict> {
         let is_falsified = get_domain_info(context, nogood, propagated_domain, domain_description);
 
@@ -817,7 +817,7 @@ impl NogoodPropagator {
             statistics,
             nogood_id,
             domain_description,
-            interval_literal_min_run_length,
+            interval_predicate_min_run_length,
         )
     }
 
@@ -837,7 +837,7 @@ impl NogoodPropagator {
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
         domain_description: &DomainDescription,
-        interval_literal_min_run_length: Option<usize>,
+        interval_predicate_min_run_length: Option<usize>,
     ) -> Result<(), Conflict> {
         statistics
             .extended_propagation_statistics
@@ -1192,7 +1192,7 @@ impl NogoodPropagator {
         // two consecutive exceptions is removed as a single range; the values in a gap which are
         // not in the domain anymore are skipped.
         //
-        // Interval literals are only used for nogoods which are stored (such that the
+        // Interval predicates are only posted for nogoods which are stored (such that the
         // explanation can be lazy) and outside of the root (where they would not shorten any
         // learned nogood).
         //
@@ -1200,7 +1200,7 @@ impl NogoodPropagator {
         // `propagated_domain` in the nogood hold (see below); this is not determined for
         // (satisfied) interval predicates over `propagated_domain`, in which case the gaps are
         // removed without posting interval predicates.
-        let interval_literal_min_run_length = interval_literal_min_run_length.filter(|_| {
+        let interval_predicate_min_run_length = interval_predicate_min_run_length.filter(|_| {
             nogood_id.is_some()
                 && context.get_checkpoint() > 0
                 && !nogood.iter().any(|predicate_id| {
@@ -1209,16 +1209,16 @@ impl NogoodPropagator {
                 })
         });
 
-        // When interval literals are used, the gaps are determined by the nogood rather than the
-        // current domain, such that the same gap always leads to the same interval literal.
+        // When interval predicates are posted, the gaps are determined by the nogood rather than
+        // the current domain, such that the same gap always leads to the same interval predicate.
         //
-        // The explanation of falsifying an interval literal consists of the predicates over the
-        // other domains, so a gap should only contain values for which *all* predicates over
+        // The explanation of an interval predicate consists of the predicates over the other
+        // domains, so a gap should only contain values for which *all* predicates over
         // `propagated_domain` in the nogood hold, including those which are already satisfied
         // (which are not part of the description). The values which are excluded by this are
         // not in the domain, so they would not be removed anyway.
         let all_exceptions: Vec<(i32, i32)>;
-        let (excluded, lb, ub) = if interval_literal_min_run_length.is_some() {
+        let (excluded, lb, ub) = if interval_predicate_min_run_length.is_some() {
             let (mut gaps_lower_bound, mut gaps_upper_bound) = (lb, ub);
             let mut nogood_exceptions = Vec::new();
             for predicate_id in nogood {
@@ -1263,7 +1263,7 @@ impl NogoodPropagator {
                 inference_code,
                 statistics,
                 nogood_id,
-                interval_literal_min_run_length,
+                interval_predicate_min_run_length,
             )?;
         }
 
@@ -1280,9 +1280,9 @@ impl NogoodPropagator {
     /// `propagated_domain` as part of extended nogood propagation; returns whether any value was
     /// removed.
     ///
-    /// If `interval_literal_min_run_length` is provided and enough values are removed, then the
-    /// gap is removed by falsifying the interval literal `[propagated_domain in gap]` (see
-    /// [`LearningOptions::interval_literal_min_run_length`]). Otherwise the gap is removed as a
+    /// If `interval_predicate_min_run_length` is provided and enough values are removed, then the
+    /// gap is removed by posting the interval predicate `[propagated_domain not in gap]` (see
+    /// [`LearningOptions::interval_predicate_min_run_length`]). Otherwise the gap is removed as a
     /// single range.
     #[allow(
         clippy::too_many_arguments,
@@ -1297,10 +1297,10 @@ impl NogoodPropagator {
         inference_code: &InferenceCode,
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
-        interval_literal_min_run_length: Option<usize>,
+        interval_predicate_min_run_length: Option<usize>,
     ) -> Result<bool, Conflict> {
         if let Some(nogood_id) = nogood_id
-            && let Some(min_run_length) = interval_literal_min_run_length
+            && let Some(min_run_length) = interval_predicate_min_run_length
         {
             let num_values_to_remove = (gap_start..=gap_end)
                 .filter(|&value| context.contains(&propagated_domain, value))
@@ -1312,7 +1312,7 @@ impl NogoodPropagator {
             if num_values_to_remove >= min_run_length.max(2) {
                 statistics
                     .extended_propagation_statistics
-                    .num_extended_interval_literal_propagations += 1;
+                    .num_extended_interval_predicate_propagations += 1;
 
                 let describing_predicate_id = last_describing_predicate_id
                     .expect("Expected a predicate describing the domain");
@@ -1461,7 +1461,7 @@ impl NogoodPropagator {
                 nogood_id,
                 &mut self.statistics,
                 &mut self.domain_description,
-                self.parameters.interval_literal_min_run_length,
+                self.parameters.interval_predicate_min_run_length,
             )
             .expect("Asserting nogood cannot fail");
 
@@ -2487,7 +2487,7 @@ impl NogoodPropagator {
                         &mut NogoodPropagatorStatistics::default(),
                         Some(nogood_id),
                         &mut DomainDescription::default(),
-                        self.parameters.interval_literal_min_run_length,
+                        self.parameters.interval_predicate_min_run_length,
                     )?;
                 }
             }
@@ -2922,7 +2922,7 @@ mod tests {
     }
 
     /// Adds the nogood `[x >= 2] /\ [x <= 8] /\ [x != 5] /\ [y == 1]` and posts `[y == 1]` at
-    /// checkpoint 1, using interval literals for runs of at least `min_run_length` values.
+    /// checkpoint 1, using interval predicates for runs of at least `min_run_length` values.
     ///
     /// Extended nogood propagation then removes the runs `[2, 4]` and `[6, 8]` from `x`.
     fn propagate_nogood_with_runs(min_run_length: usize) -> (State, DomainId, DomainId) {
@@ -2930,13 +2930,12 @@ mod tests {
         let nogood_handle = state.add_propagator(NogoodPropagatorConstructor::new(
             0,
             LearningOptions {
-                interval_literal_min_run_length: Some(min_run_length),
+                interval_predicate_min_run_length: Some(min_run_length),
                 ..Default::default()
             },
             PropagationMode::ExtendedNogoodPropagation,
             Priority::High,
         ));
-        state.add_interval_definition_propagator();
         let x = state.new_interval_variable(0, 10, None);
         let y = state.new_interval_variable(0, 1, None);
 
@@ -3041,13 +3040,12 @@ mod tests {
         let nogood_handle = state.add_propagator(NogoodPropagatorConstructor::new(
             0,
             LearningOptions {
-                interval_literal_min_run_length: Some(2),
+                interval_predicate_min_run_length: Some(2),
                 ..Default::default()
             },
             PropagationMode::ExtendedNogoodPropagation,
             Priority::High,
         ));
-        state.add_interval_definition_propagator();
         let x = state.new_interval_variable(0, 10, None);
         let y = state.new_interval_variable(0, 1, None);
 
