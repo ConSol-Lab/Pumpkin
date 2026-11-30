@@ -65,8 +65,6 @@ pub(crate) struct IntervalLiterals {
     /// The propagator enforcing the definitions; interval literals can only be created once it
     /// has been added.
     handle: Option<PropagatorHandle<IntervalDefinitionPropagator>>,
-    /// The inference code used by the [`IntervalDefinitionPropagator`].
-    inference_code: Option<InferenceCode>,
     /// Maps `(domain, lower_bound, upper_bound)` to the corresponding literal.
     literals: HashMap<(DomainId, i32, i32), Literal>,
     /// The definitions; the index of a definition is used as its [`LocalId`].
@@ -78,11 +76,6 @@ pub(crate) struct IntervalLiterals {
 impl IntervalLiterals {
     pub(crate) fn handle(&self) -> Option<PropagatorHandle<IntervalDefinitionPropagator>> {
         self.handle
-    }
-
-    #[allow(unused, reason = "Used when checking propagations")]
-    pub(crate) fn inference_code(&self) -> Option<&InferenceCode> {
-        self.inference_code.as_ref()
     }
 
     pub(crate) fn num_definitions(&self) -> usize {
@@ -204,10 +197,8 @@ impl IntervalLiterals {
     pub(crate) fn set_propagator(
         &mut self,
         handle: PropagatorHandle<IntervalDefinitionPropagator>,
-        inference_code: InferenceCode,
     ) {
         self.handle = Some(handle);
-        self.inference_code = Some(inference_code);
     }
 }
 

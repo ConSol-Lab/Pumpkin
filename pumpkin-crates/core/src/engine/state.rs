@@ -253,11 +253,9 @@ impl State {
 
         let inference_code =
             InferenceCode::new(self.new_constraint_tag(), IntervalLiteralDefinition);
-        let handle = self.add_propagator(IntervalDefinitionPropagatorConstructor {
-            inference_code: inference_code.clone(),
-        });
-        self.interval_literals
-            .set_propagator(handle, inference_code);
+        let handle =
+            self.add_propagator(IntervalDefinitionPropagatorConstructor { inference_code });
+        self.interval_literals.set_propagator(handle);
     }
 
     /// Creates a new sparse domain with the given values.
@@ -925,49 +923,46 @@ impl State {
         consequent: Option<Predicate>,
         inference_code: &InferenceCode,
     ) {
-        let premises: Vec<_> = premises.into_iter().collect();
+        // Checkers do not know the meaning of interval literals, so every premise is rewritten
+        // into the predicates it implies over the interval variable (other predicates are kept as
+        // they are). A consequent over an interval literal does not correspond to a single
+        // predicate after rewriting, so its negation is added to the premises instead and the
+        // inference is checked as a conflict.
+        let mut premises: Vec<_> = premises
+            .into_iter()
+            .flat_map(|predicate| self.interval_literals.expand(predicate))
+            .collect();
+        let consequent = match consequent {
+            Some(consequent)
+                if self
+                    .interval_literals
+                    .definition_of(consequent.get_domain())
+                    .is_some() =>
+            {
+                premises.extend(self.interval_literals.expand(!consequent));
+                None
+            }
+            consequent => consequent,
+        };
 
-        // The definitions of interval literals are checked by rewriting the literals into the
-        // predicates they imply; the inference holds if the premises and the negated consequent
-        // are then mutually exclusive.
-        if self.interval_literals.inference_code() == Some(inference_code) {
-            let expanded = premises
-                .iter()
-                .copied()
-                .chain(consequent.map(|consequent| !consequent))
-                .flat_map(|predicate| self.interval_literals.expand(predicate));
-
-            assert!(
-                VariableState::prepare_for_conflict_check(expanded, None).is_err(),
-                "interval definition inference {premises:?} -> {consequent:?} is not valid",
-            );
+        // Without interval literals, the premises are true on the trail and therefore consistent.
+        // After rewriting they can be mutually exclusive (e.g., for the definitions of interval
+        // literals), in which case the inference trivially holds.
+        let Ok(variable_state) =
+            VariableState::prepare_for_conflict_check(premises.iter().copied(), consequent)
+        else {
             return;
-        }
+        };
 
-        let any_checker_accepts_inference =
-            self.checkers
-                .for_inference_code(inference_code)
-                .any(|checker| {
-                    // Construct the variable state for the conflict check.
-                    let variable_state = VariableState::prepare_for_conflict_check(
-                        premises.clone(),
-                        consequent,
-                    )
-                    .unwrap_or_else(|domain| {
-                        panic!(
-                            "inconsistent atomics over domain {domain:?} in inference by {inference_code:?}"
-                        )
-                    });
-
-                    checker.check(variable_state, &premises, consequent.as_ref())
-                });
+        let any_checker_accepts_inference = self
+            .checkers
+            .for_inference_code(inference_code)
+            .any(|checker| checker.check(variable_state.clone(), &premises, consequent.as_ref()));
 
         assert!(
             any_checker_accepts_inference,
             "checker for inference code {:?} fails on inference {:?} -> {:?}",
-            inference_code,
-            premises.into_iter().collect::<Vec<_>>(),
-            consequent,
+            inference_code, premises, consequent,
         );
     }
 }
@@ -1575,5 +1570,76 @@ mod tests {
 
         let _ = state.restore_to(0);
         assert_eq!(state.get_literal_value(literal), None);
+    }
+
+    /// The nogood `[y == 1] /\ [x >= 3] /\ [x <= 8]` together with the interval literal
+    /// `l <-> [x in [lower_bound, upper_bound]]`, where the nogood checker is registered for the
+    /// returned inference code.
+    #[cfg(feature = "check-propagations")]
+    fn nogood_with_interval_literal(
+        lower_bound: i32,
+        upper_bound: i32,
+    ) -> (
+        State,
+        crate::variables::DomainId,
+        crate::variables::Literal,
+        InferenceCode,
+    ) {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 10, None);
+        let literal = state
+            .get_propagation_context()
+            .interval_literal(x, lower_bound, upper_bound);
+
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = state.add_inference_checker(
+            constraint_tag,
+            TestLabel,
+            crate::propagators::nogoods::NogoodChecker {
+                nogood: vec![predicate![y == 1], predicate![x >= 3], predicate![x <= 8]].into(),
+            },
+        );
+
+        (state, y, literal, inference_code)
+    }
+
+    #[test]
+    #[cfg(feature = "check-propagations")]
+    fn checker_accepts_interval_literal_as_consequent() {
+        let (state, y, literal, inference_code) = nogood_with_interval_literal(3, 5);
+
+        state.run_checker(
+            [predicate![y == 1]],
+            Some(literal.get_false_predicate()),
+            &inference_code,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "check-propagations")]
+    #[should_panic(expected = "fails on inference")]
+    fn checker_rejects_interval_literal_not_implied_by_nogood() {
+        // The value 2 is not excluded by the nogood.
+        let (state, y, literal, inference_code) = nogood_with_interval_literal(2, 5);
+
+        state.run_checker(
+            [predicate![y == 1]],
+            Some(literal.get_false_predicate()),
+            &inference_code,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "check-propagations")]
+    fn checker_accepts_interval_literal_as_premise() {
+        let (state, y, literal, inference_code) = nogood_with_interval_literal(3, 5);
+
+        state.run_checker(
+            [literal.get_true_predicate()],
+            Some(predicate![y != 1]),
+            &inference_code,
+        );
     }
 }
