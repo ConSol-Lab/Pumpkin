@@ -490,9 +490,7 @@ impl Assignments {
     /// e.g., if [x >= 10] is explicitly present on the trail but not [x >= 6], then the
     /// trail position for [x >= 10] will be returned for the case [x >= 6].
     pub(crate) fn get_trail_position(&self, predicate: &Predicate) -> Option<usize> {
-        self.domains[predicate.get_domain()]
-            .get_update_info(predicate)
-            .map(|u| u.trail_position)
+        self.get_update_info(predicate).map(|u| u.trail_position)
     }
 
     /// If the predicate is assigned true, returns the decision level and the trail position at
@@ -501,17 +499,44 @@ impl Assignments {
         &self,
         predicate: &Predicate,
     ) -> Option<(usize, usize)> {
-        self.domains[predicate.get_domain()]
-            .get_update_info(predicate)
+        self.get_update_info(predicate)
             .map(|u| (u.checkpoint, u.trail_position))
     }
 
     /// If the predicate is assigned true, returns the decision level of the predicate.
     /// Otherwise returns None.
     pub(crate) fn get_checkpoint_for_predicate(&self, predicate: &Predicate) -> Option<usize> {
-        self.domains[predicate.get_domain()]
-            .get_update_info(predicate)
-            .map(|u| u.checkpoint)
+        self.get_update_info(predicate).map(|u| u.checkpoint)
+    }
+
+    /// Returns the checkpoint and trail position at which the provided [`Predicate`] became true,
+    /// or `None` if it is not true.
+    fn get_update_info(&self, predicate: &Predicate) -> Option<PairDecisionLevelTrailPosition> {
+        let domain = &self.domains[predicate.get_domain()];
+        match predicate.get_predicate_type() {
+            PredicateType::NotInInterval => {
+                let (lower_bound, upper_bound) = self.interval(*predicate);
+                domain.removal_info_of_range(lower_bound, upper_bound)
+            }
+            PredicateType::InInterval => {
+                // Both bounds of the interval need to hold, so the predicate became true when the
+                // last of them became true.
+                let (lower_bound, upper_bound) = self.interval(*predicate);
+                let domain_id = predicate.get_domain();
+                let lower_bound_info =
+                    domain.get_update_info(&predicate!(domain_id >= lower_bound))?;
+                let upper_bound_info =
+                    domain.get_update_info(&predicate!(domain_id <= upper_bound))?;
+                Some(
+                    if lower_bound_info.trail_position > upper_bound_info.trail_position {
+                        lower_bound_info
+                    } else {
+                        upper_bound_info
+                    },
+                )
+            }
+            _ => domain.get_update_info(predicate),
+        }
     }
 
     pub fn get_domain_descriptions(&self) -> Vec<Predicate> {
@@ -810,8 +835,25 @@ impl Assignments {
         let value = predicate.get_right_hand_side();
 
         let update_took_place = match predicate.get_predicate_type() {
-            PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+            PredicateType::NotInInterval => {
+                // The values of the interval are removed as a range (which also notifies the
+                // notification engine).
+                let (lower_bound, upper_bound) = self.interval(predicate);
+                return self.remove_range_from_domain(
+                    domain_id,
+                    lower_bound,
+                    upper_bound,
+                    reason,
+                    notification_engine,
+                );
+            }
+            PredicateType::InInterval => {
+                let (lower_bound, upper_bound) = self.interval(predicate);
+                let lower_bound_changed =
+                    self.tighten_lower_bound(domain_id, lower_bound, reason)?;
+                let upper_bound_changed =
+                    self.tighten_upper_bound(domain_id, upper_bound, reason)?;
+                lower_bound_changed || upper_bound_changed
             }
             PredicateType::LowerBound => self.tighten_lower_bound(domain_id, value, reason)?,
             PredicateType::UpperBound => self.tighten_upper_bound(domain_id, value, reason)?,
@@ -901,7 +943,21 @@ impl Assignments {
 
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                // The predicate is true (false) at the trail position if it (its negation) became
+                // true at or before the trail position.
+                if self
+                    .get_trail_position(&predicate)
+                    .is_some_and(|position| position <= trail_position)
+                {
+                    Some(true)
+                } else if self
+                    .get_trail_position(&!predicate)
+                    .is_some_and(|position| position <= trail_position)
+                {
+                    Some(false)
+                } else {
+                    None
+                }
             }
             PredicateType::LowerBound => {
                 if self.get_lower_bound_at_trail_position(domain_id, trail_position) >= value {
@@ -1363,6 +1419,50 @@ impl IntegerDomain {
         (value <= piece.end).then_some((piece_start, piece))
     }
 
+    /// Returns the checkpoint and trail position at which the last value in `from..=to` was
+    /// removed from the domain, or `None` if any of these values is still in the domain.
+    ///
+    /// A value is either removed explicitly (as part of a hole piece) or by a bound passing it.
+    /// The values which are not in a hole piece form gaps between the pieces; such a gap lies
+    /// entirely below the lower-bound or above the upper-bound (otherwise it contains a value in
+    /// the domain), so its values were removed last when the bound passed the value of the gap
+    /// furthest from that bound.
+    fn removal_info_of_range(&self, from: i32, to: i32) -> Option<PairDecisionLevelTrailPosition> {
+        let mut latest: Option<PairDecisionLevelTrailPosition> = None;
+        let mut update_latest = |info: PairDecisionLevelTrailPosition| {
+            if latest.is_none_or(|latest| latest.trail_position < info.trail_position) {
+                latest = Some(info);
+            }
+        };
+
+        let mut value = from;
+        while value <= to {
+            if let Some(piece) = self.hole_containing(value) {
+                update_latest(piece.update_info);
+                value = piece.end + 1;
+                continue;
+            }
+
+            // The values `value..=gap_end` are not in a hole piece.
+            let gap_end = self
+                .holes
+                .get(self.index_of_first_piece_after(value))
+                .map_or(to, |&(next_piece_start, _)| to.min(next_piece_start - 1));
+
+            if gap_end < self.lower_bound() {
+                update_latest(self.get_update_info(&predicate!(self.id >= gap_end + 1))?);
+            } else if value > self.upper_bound() {
+                update_latest(self.get_update_info(&predicate!(self.id <= value - 1))?);
+            } else {
+                return None;
+            }
+
+            value = gap_end + 1;
+        }
+
+        latest
+    }
+
     /// Returns the removed piece which contains `value`, if any.
     fn hole_containing(&self, value: i32) -> Option<HolePiece> {
         self.piece_containing(value).map(|(_, piece)| piece)
@@ -1721,7 +1821,9 @@ impl IntegerDomain {
 
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                unreachable!(
+                    "the update info of interval predicates is determined by the assignments"
+                )
             }
             PredicateType::LowerBound => {
                 // Recall that by the nature of the updates,
@@ -1987,6 +2089,183 @@ mod tests {
             .expect("non-empty domain");
         assert_eq!(assignments.evaluate_predicate(not_in), Some(true));
         assert_eq!(assignments.evaluate_predicate(!not_in), Some(false));
+    }
+
+    #[test]
+    fn posting_not_in_interval_removes_the_remaining_values_of_the_interval() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x != 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+
+        assignments.new_checkpoint();
+        let changed = assignments
+            .post_predicate(not_in, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(changed);
+        assert!((3..=6).all(|value| !assignments.is_value_in_domain(x, value)));
+        assert!(assignments.is_value_in_domain(x, 2) && assignments.is_value_in_domain(x, 7));
+        assert_eq!(assignments.evaluate_predicate(not_in), Some(true));
+
+        // The predicate became true with the last trail entry, at checkpoint 2.
+        assert_eq!(
+            assignments.get_trail_position(&not_in),
+            Some(assignments.num_trail_entries() - 1)
+        );
+        assert_eq!(assignments.get_checkpoint_for_predicate(&not_in), Some(2));
+
+        // Posting it again does not change anything.
+        let changed = assignments
+            .post_predicate(not_in, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(!changed);
+    }
+
+    #[test]
+    fn posting_not_in_interval_which_covers_the_domain_empties_the_domain() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(3, 6);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 0, 10);
+
+        assert!(
+            assignments
+                .post_predicate(not_in, None, &mut notification_engine)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn posting_in_interval_tightens_both_bounds() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let in_interval = !assignments.not_in_interval_predicate(x, 3, 6);
+
+        assignments.new_checkpoint();
+        let changed = assignments
+            .post_predicate(in_interval, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(changed);
+        assert_eq!(assignments.get_lower_bound(x), 3);
+        assert_eq!(assignments.get_upper_bound(x), 6);
+        assert_eq!(assignments.evaluate_predicate(in_interval), Some(true));
+        assert_eq!(
+            assignments.get_trail_position(&in_interval),
+            Some(assignments.num_trail_entries() - 1)
+        );
+    }
+
+    #[test]
+    fn not_in_interval_becomes_true_when_its_last_value_is_removed() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        // The values 3 and 4 are removed as holes, after which the upper-bound removes 5 and 6.
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x != 3), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignments
+            .post_predicate(predicate!(x != 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let after_holes = assignments.num_trail_entries() - 1;
+        assert_eq!(assignments.get_trail_position(&not_in), None);
+
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x <= 8), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignments
+            .post_predicate(predicate!(x <= 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let upper_bound_position = assignments.num_trail_entries() - 1;
+
+        assert_eq!(
+            assignments.get_trail_position(&not_in),
+            Some(upper_bound_position)
+        );
+        assert_eq!(assignments.get_checkpoint_for_predicate(&not_in), Some(2));
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(not_in, after_holes),
+            None
+        );
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(not_in, upper_bound_position),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn not_in_interval_becomes_true_when_the_lower_bound_passes_the_interval() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x >= 5), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let first_bound = assignments.num_trail_entries() - 1;
+        let _ = assignments
+            .post_predicate(predicate!(x >= 8), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let second_bound = assignments.num_trail_entries() - 1;
+
+        assert_eq!(assignments.get_trail_position(&not_in), Some(second_bound));
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(not_in, first_bound),
+            None
+        );
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(!not_in, second_bound),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn in_interval_is_false_at_a_trail_position_if_not_in_interval_is_true() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x >= 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let lower_bound_position = assignments.num_trail_entries() - 1;
+        let _ = assignments
+            .post_predicate(predicate!(x <= 5), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let upper_bound_position = assignments.num_trail_entries() - 1;
+
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(!not_in, lower_bound_position),
+            None
+        );
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(!not_in, upper_bound_position),
+            Some(true)
+        );
+        assert_eq!(
+            assignments.evaluate_predicate_at_trail_position(not_in, upper_bound_position),
+            Some(false)
+        );
     }
 
     #[test]
