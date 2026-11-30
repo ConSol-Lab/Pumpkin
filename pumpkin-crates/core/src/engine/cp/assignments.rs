@@ -132,6 +132,7 @@ impl Assignments {
             old_lower_bound: lower_bound,
             old_upper_bound: upper_bound,
             reason: None,
+            range_end: None,
         });
         let upper_bound_position = self.trail.len();
         self.trail.push(ConstraintProgrammingTrailEntry {
@@ -139,6 +140,7 @@ impl Assignments {
             old_lower_bound: lower_bound,
             old_upper_bound: upper_bound,
             reason: None,
+            range_end: None,
         });
 
         let _ = self.domains.push(IntegerDomain::new(
@@ -423,6 +425,7 @@ impl Assignments {
             old_lower_bound,
             old_upper_bound,
             reason,
+            range_end: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -463,6 +466,7 @@ impl Assignments {
             old_lower_bound,
             old_upper_bound,
             reason,
+            range_end: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -504,6 +508,7 @@ impl Assignments {
             old_lower_bound,
             old_upper_bound,
             reason,
+            range_end: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -537,7 +542,30 @@ impl Assignments {
             return self.domains[domain_id].verify_consistency();
         }
 
-        let predicate = predicate!(domain_id != removed_value_from_domain);
+        self.remove_run(
+            domain_id,
+            removed_value_from_domain,
+            removed_value_from_domain,
+            reason,
+        )?;
+
+        Ok(true)
+    }
+
+    /// Removes the values `start..=end` from the domain using a single trail entry.
+    ///
+    /// All of these values should be in the domain.
+    fn remove_run(
+        &mut self,
+        domain_id: DomainId,
+        start: i32,
+        end: i32,
+        reason: Option<ReasonRef>,
+    ) -> Result<(), EmptyDomain> {
+        pumpkin_assert_moderate!(
+            (start..=end).all(|value| self.domains[domain_id].contains(value)),
+            "all values of a run should be in the domain"
+        );
 
         let old_lower_bound = self.get_lower_bound(domain_id);
         let old_upper_bound = self.get_upper_bound(domain_id);
@@ -546,16 +574,17 @@ impl Assignments {
         let trail_position = self.trail.len();
 
         self.trail.push(ConstraintProgrammingTrailEntry {
-            predicate,
+            predicate: predicate!(domain_id != start),
             old_lower_bound,
             old_upper_bound,
             reason,
+            range_end: (start != end).then_some(end),
         });
 
         let checkpoint = self.get_checkpoint();
         let domain = &mut self.domains[domain_id];
 
-        let _ = domain.remove_value(removed_value_from_domain, checkpoint, trail_position);
+        domain.remove_range(start, end, checkpoint, trail_position);
 
         let changed_lower_bound = domain.lower_bound().abs_diff(old_lower_bound) as u64;
         let changed_upper_bound = old_upper_bound.abs_diff(domain.upper_bound()) as u64;
@@ -563,13 +592,75 @@ impl Assignments {
         if changed_lower_bound + changed_upper_bound > 0 {
             self.pruned_values += changed_upper_bound + changed_lower_bound;
         } else {
-            self.pruned_values += 1;
+            self.pruned_values += end.abs_diff(start) as u64 + 1;
         }
 
         self.update_bounds_snapshot(domain_id);
         let _ = self.domains[domain_id].verify_consistency()?;
 
-        Ok(true)
+        Ok(())
+    }
+
+    /// Removes the values `start..=end` from the domain of `domain_id`.
+    ///
+    /// Values which are not in the domain are skipped: the remaining values are split into
+    /// maximal runs of consecutive values in the domain, and each run is removed using a single
+    /// trail entry, all sharing the provided `reason`. For example, if the domain is `[0, 10]`
+    /// with the hole `[4, 6]`, then removing `[2, 8]` removes the runs `[2, 3]` and `[7, 8]`.
+    ///
+    /// If the removal results in an empty domain, then the last removed value is removed using
+    /// its own trail entry, such that the last trail entry is a disequality predicate for the last
+    /// value in the domain (as is the case when removing a single value).
+    ///
+    /// Returns whether any value was removed, or [`EmptyDomain`] if the domain became empty.
+    pub(crate) fn remove_range_from_domain(
+        &mut self,
+        domain_id: DomainId,
+        start: i32,
+        end: i32,
+        reason: Option<ReasonRef>,
+        notification_engine: &mut NotificationEngine,
+    ) -> Result<bool, EmptyDomain> {
+        let (lower_bound_before, upper_bound_before) = self.bounds[domain_id];
+
+        let first = start.max(lower_bound_before);
+        let last = end.min(upper_bound_before);
+        if first > last {
+            return self.domains[domain_id].verify_consistency();
+        }
+
+        // If all values in the domain are removed, then we remove the upper-bound separately
+        // (see the documentation of this method).
+        let empties_domain = first == lower_bound_before && last == upper_bound_before;
+        let last_of_runs = if empties_domain { last - 1 } else { last };
+
+        let mut removal_took_place = false;
+        let mut from = first;
+        while let Some((run_start, run_end)) =
+            self.domains[domain_id].next_run_in_domain(from, last_of_runs)
+        {
+            self.remove_run(domain_id, run_start, run_end, reason)?;
+            removal_took_place = true;
+            from = run_end + 1;
+        }
+
+        if empties_domain {
+            self.remove_run(domain_id, last, last, reason)?;
+            unreachable!("removing all values from the domain results in an empty domain");
+        }
+
+        if removal_took_place {
+            notification_engine.event_occurred(
+                lower_bound_before,
+                upper_bound_before,
+                self.domains[domain_id].lower_bound(),
+                self.domains[domain_id].upper_bound(),
+                removal_took_place,
+                domain_id,
+            );
+        }
+
+        Ok(removal_took_place)
     }
 
     /// Apply the given [`Predicate`] to the integer domains.
@@ -788,10 +879,8 @@ impl Assignments {
                 let add_on_lower_bound = entry.old_lower_bound.abs_diff(lower_bound_before) as u64;
                 self.pruned_values -= add_on_upper_bound + add_on_lower_bound;
 
-                if entry.predicate.is_not_equal_predicate()
-                    && add_on_lower_bound + add_on_upper_bound == 0
-                {
-                    self.pruned_values -= 1;
+                if add_on_lower_bound + add_on_upper_bound == 0 {
+                    self.pruned_values -= entry.num_removed_values();
                 }
 
                 let fixed_before =
@@ -856,7 +945,7 @@ impl Assignments {
         self.trail
             .iter()
             .find_map(|entry| {
-                if entry.predicate == predicate {
+                if entry.covers(predicate) {
                     entry.reason
                 } else {
                     None
@@ -877,6 +966,63 @@ pub(crate) struct ConstraintProgrammingTrailEntry {
     /// propagation  took place, e.g., does _not_ make sense in the case of a decision or if
     /// the update was due  to synchronisation from the propositional trail.
     pub(crate) reason: Option<ReasonRef>,
+    /// For a [`PredicateType::NotEqual`] entry which removed several consecutive values at once,
+    /// the last removed value (inclusive); the removed values are then `rhs..=range_end`, where
+    /// `rhs` is the right-hand side of [`ConstraintProgrammingTrailEntry::predicate`].
+    ///
+    /// This is `None` for all other entries (including the removal of a single value).
+    pub(crate) range_end: Option<i32>,
+}
+
+impl ConstraintProgrammingTrailEntry {
+    /// Returns whether `predicate` was explicitly set to true by this trail entry.
+    ///
+    /// This is the case if it is the [`ConstraintProgrammingTrailEntry::predicate`], or if it is a
+    /// disequality predicate for one of the values removed by this entry.
+    pub(crate) fn covers(&self, predicate: Predicate) -> bool {
+        if self.predicate == predicate {
+            return true;
+        }
+
+        let Some(range_end) = self.range_end else {
+            return false;
+        };
+
+        predicate.is_not_equal_predicate()
+            && predicate.get_domain() == self.predicate.get_domain()
+            && (self.predicate.get_right_hand_side()..=range_end)
+                .contains(&predicate.get_right_hand_side())
+    }
+
+    /// Returns the predicates which were explicitly set to true by this trail entry; this is
+    /// [`ConstraintProgrammingTrailEntry::predicate`], or a disequality predicate for every
+    /// removed value if this entry removed several values at once.
+    pub(crate) fn propagated_predicates(&self) -> impl Iterator<Item = Predicate> + use<> {
+        let predicate = self.predicate;
+        let domain_id = predicate.get_domain();
+        let start = predicate.get_right_hand_side();
+        let range_end = self.range_end;
+
+        // Without a range, the iterator yields `predicate` exactly once.
+        (start..=range_end.unwrap_or(start)).map(move |value| {
+            if range_end.is_some() {
+                predicate!(domain_id != value)
+            } else {
+                predicate
+            }
+        })
+    }
+
+    /// Returns the number of values removed by this entry if it is a disequality entry, and 0
+    /// otherwise.
+    fn num_removed_values(&self) -> u64 {
+        if !self.predicate.is_not_equal_predicate() {
+            return 0;
+        }
+
+        let start = self.predicate.get_right_hand_side();
+        self.range_end.unwrap_or(start).abs_diff(start) as u64 + 1
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1102,22 +1248,38 @@ impl IntegerDomain {
         true
     }
 
+    #[cfg(test)]
     fn remove_value(
         &mut self,
         removed_value: i32,
         checkpoint: usize,
         trail_position: usize,
     ) -> bool {
-        if removed_value < self.lower_bound()
-            || removed_value > self.upper_bound()
-            || self.is_hole(removed_value)
-        {
+        if !self.contains(removed_value) {
             return false;
         }
 
+        self.remove_range(removed_value, removed_value, checkpoint, trail_position);
+        true
+    }
+
+    /// Removes the values `start..=end` from the domain as a single piece.
+    ///
+    /// All of these values should be in the domain.
+    fn remove_range(&mut self, start: i32, end: i32, checkpoint: usize, trail_position: usize) {
+        pumpkin_assert_moderate!(start <= end);
+        pumpkin_assert_moderate!(self.lower_bound() <= start && end <= self.upper_bound());
+        pumpkin_assert_moderate!(
+            self.holes
+                .range(..=end)
+                .next_back()
+                .is_none_or(|(_, piece)| piece.end < start),
+            "the removed values should not overlap with a hole"
+        );
+
         self.hole_updates.push(HoleUpdateInfo {
-            start: removed_value,
-            end: removed_value,
+            start,
+            end,
             checkpoint,
             triggered_lower_bound_update: false,
             triggered_upper_bound_update: false,
@@ -1125,9 +1287,9 @@ impl IntegerDomain {
         // Note that it is important to remove the hole now,
         // because the later if statements may use the holes.
         let old_none_entry = self.holes.insert(
-            removed_value,
+            start,
             HolePiece {
-                end: removed_value,
+                end,
                 update_info: PairDecisionLevelTrailPosition {
                     checkpoint,
                     trail_position,
@@ -1136,24 +1298,48 @@ impl IntegerDomain {
         );
         pumpkin_assert_moderate!(old_none_entry.is_none());
 
-        // Check if removing a value triggers a lower bound update.
-        if self.lower_bound() == removed_value {
-            let _ = self.set_lower_bound(removed_value + 1, checkpoint, trail_position);
+        // Check if removing the values triggers a lower bound update.
+        if self.lower_bound() == start {
+            let _ = self.set_lower_bound(end + 1, checkpoint, trail_position);
             self.hole_updates
                 .last_mut()
                 .expect("we just pushed a value, so must be present")
                 .triggered_lower_bound_update = true;
         }
-        // Check if removing the value triggers an upper bound update.
-        if self.upper_bound() == removed_value {
-            let _ = self.set_upper_bound(removed_value - 1, checkpoint, trail_position);
+        // Check if removing the values triggers an upper bound update.
+        if self.upper_bound() == end {
+            let _ = self.set_upper_bound(start - 1, checkpoint, trail_position);
             self.hole_updates
                 .last_mut()
                 .expect("we just pushed a value, so must be present")
                 .triggered_upper_bound_update = true;
         }
+    }
 
-        true
+    /// Returns the first maximal run `[run_start, run_end]` of consecutive values in the domain
+    /// with `from <= run_start` and `run_end <= to`, if there is any.
+    ///
+    /// Both `from` and `to` should be within the bounds of the domain.
+    fn next_run_in_domain(&self, from: i32, to: i32) -> Option<(i32, i32)> {
+        // Skip the removed piece containing `from`; pieces can be adjacent, so this may skip
+        // several pieces.
+        let mut run_start = from;
+        while let Some(piece) = self.hole_containing(run_start) {
+            run_start = piece.end + 1;
+        }
+
+        if run_start > to {
+            return None;
+        }
+
+        // The run ends right before the next removed piece (or at `to`).
+        let run_end = self
+            .holes
+            .range(run_start..=to)
+            .next()
+            .map_or(to, |(&next_piece_start, _)| next_piece_start - 1);
+
+        Some((run_start, run_end))
     }
 
     fn debug_is_valid_upper_bound_domain_update(
@@ -1286,14 +1472,14 @@ impl IntegerDomain {
                 pumpkin_assert_moderate!(domain_id == self.id);
 
                 let not_equal_constant = entry.predicate.get_right_hand_side();
+                let range_end = entry.range_end.unwrap_or(not_equal_constant);
 
                 let hole_update = self
                     .hole_updates
                     .pop()
                     .expect("Must have record of domain removal.");
                 pumpkin_assert_moderate!(
-                    hole_update.start == not_equal_constant
-                        && hole_update.end == not_equal_constant
+                    hole_update.start == not_equal_constant && hole_update.end == range_end
                 );
 
                 let removed_piece = self
@@ -2291,6 +2477,162 @@ mod tests {
             assignments
                 .evaluate_predicate(ub_predicate(6))
                 .is_some_and(|x| x)
+        );
+    }
+
+    #[test]
+    fn remove_range_is_split_around_existing_hole() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignment = Assignments::default();
+        let x = assignment.grow(0, 10);
+        notification_engine.grow();
+
+        assignment.new_checkpoint();
+        let removed = assignment
+            .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(removed);
+        let hole_position = assignment.num_trail_entries() - 1;
+
+        let removed = assignment
+            .remove_range_from_domain(x, 2, 8, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(removed);
+
+        assert_eq!(
+            assignment.get_domain_iterator(x).collect::<Vec<_>>(),
+            vec![0, 1, 9, 10]
+        );
+        assert_eq!(assignment.get_pruned_value_count(), 7);
+
+        // The existing hole is kept, and the range is split into the runs [2, 3] and [7, 8].
+        let entries = (hole_position..assignment.num_trail_entries())
+            .map(|index| {
+                let entry = assignment.get_trail_entry(index);
+                (entry.predicate, entry.range_end)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![
+                (predicate!(x != 4), Some(6)),
+                (predicate!(x != 2), Some(3)),
+                (predicate!(x != 7), Some(8)),
+            ]
+        );
+
+        // Each removed value is attributed to the entry which removed it.
+        assert_eq!(
+            assignment.get_trail_position(&predicate!(x != 5)),
+            Some(hole_position)
+        );
+        assert_eq!(
+            assignment.get_trail_position(&predicate!(x != 3)),
+            Some(hole_position + 1)
+        );
+        assert_eq!(
+            assignment.get_trail_position(&predicate!(x != 7)),
+            Some(hole_position + 2)
+        );
+        assert!(!assignment.is_value_in_domain_at_trail_position(x, 7, hole_position + 2));
+        assert!(assignment.is_value_in_domain_at_trail_position(x, 7, hole_position + 1));
+
+        let _ = assignment.synchronise(0, &mut notification_engine);
+
+        assert_eq!(
+            assignment.get_domain_iterator(x).collect::<Vec<_>>(),
+            (0..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(assignment.get_pruned_value_count(), 0);
+    }
+
+    #[test]
+    fn remove_range_at_bounds_jumps_over_adjacent_holes() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignment = Assignments::default();
+        let x = assignment.grow(0, 10);
+        notification_engine.grow();
+
+        assignment.new_checkpoint();
+        let _ = assignment
+            .remove_range_from_domain(x, 3, 4, None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignment
+            .remove_range_from_domain(x, 6, 7, None, &mut notification_engine)
+            .expect("non-empty domain");
+
+        let _ = assignment
+            .remove_range_from_domain(x, -5, 2, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert_eq!(assignment.get_lower_bound(x), 5);
+
+        let _ = assignment
+            .remove_range_from_domain(x, 8, 15, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert_eq!(assignment.get_upper_bound(x), 5);
+
+        let _ = assignment.synchronise(0, &mut notification_engine);
+
+        assert_eq!(assignment.get_lower_bound(x), 0);
+        assert_eq!(assignment.get_upper_bound(x), 10);
+        assert_eq!(assignment.get_domain_iterator(x).count(), 11);
+        assert_eq!(assignment.get_pruned_value_count(), 0);
+    }
+
+    #[test]
+    fn remove_range_of_removed_values_does_nothing() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignment = Assignments::default();
+        let x = assignment.grow(0, 10);
+        notification_engine.grow();
+
+        assignment.new_checkpoint();
+        let _ = assignment
+            .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
+            .expect("non-empty domain");
+        let num_trail_entries = assignment.num_trail_entries();
+
+        let removed = assignment
+            .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(!removed);
+        let removed = assignment
+            .remove_range_from_domain(x, 11, 20, None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert!(!removed);
+
+        assert_eq!(assignment.num_trail_entries(), num_trail_entries);
+    }
+
+    #[test]
+    fn remove_range_emptying_domain_ends_with_single_value_removal() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignment = Assignments::default();
+        let x = assignment.grow(0, 10);
+        notification_engine.grow();
+
+        assignment.new_checkpoint();
+        let _ = assignment
+            .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
+            .expect("non-empty domain");
+        let num_trail_entries = assignment.num_trail_entries();
+
+        let result = assignment.remove_range_from_domain(x, -5, 20, None, &mut notification_engine);
+        assert!(result.is_err());
+
+        let entries = (num_trail_entries..assignment.num_trail_entries())
+            .map(|index| {
+                let entry = assignment.get_trail_entry(index);
+                (entry.predicate, entry.range_end)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![
+                (predicate!(x != 0), Some(3)),
+                (predicate!(x != 7), Some(9)),
+                (predicate!(x != 10), None),
+            ]
         );
     }
 }

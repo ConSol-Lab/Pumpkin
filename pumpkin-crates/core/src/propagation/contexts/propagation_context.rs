@@ -288,6 +288,58 @@ impl PropagationContext<'_> {
             }
         }
     }
+
+    /// Removes the values `start..=end` (both inclusive) from the domain of `domain_id`, i.e.,
+    /// it sets the predicates `[domain_id != v]` for all `start <= v <= end` to true, with the
+    /// provided reason.
+    ///
+    /// The values which are not in the domain are skipped, and every maximal run of consecutive
+    /// values which are in the domain is removed using a single trail entry; all of these share
+    /// the provided reason, which should thus explain the removal of the whole range.
+    ///
+    /// If the domain becomes empty, then the [`EmptyDomainConflict`] error is returned. At that
+    /// point, no-more propagation should happen.
+    pub fn remove_range(
+        &mut self,
+        domain_id: DomainId,
+        start: i32,
+        end: i32,
+        reason: impl Into<Reason>,
+    ) -> Result<(), EmptyDomainConflict> {
+        let slot = self.reason_store.new_slot();
+
+        let modification_result = self.assignments.remove_range_from_domain(
+            domain_id,
+            start,
+            end,
+            Some(slot.reason_ref()),
+            self.notification_engine,
+        );
+
+        match modification_result {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                let _ = slot.populate(
+                    self.propagator_id,
+                    build_reason(reason, self.reification_literal),
+                );
+                Ok(())
+            }
+            Err(EmptyDomain) => {
+                let _ = slot.populate(
+                    self.propagator_id,
+                    build_reason(reason, self.reification_literal),
+                );
+                let (trigger_predicate, trigger_reason) =
+                    self.assignments.remove_last_trail_element();
+
+                Err(EmptyDomainConflict {
+                    trigger_predicate,
+                    trigger_reason: Some(trigger_reason),
+                })
+            }
+        }
+    }
 }
 
 pub(crate) fn build_reason(

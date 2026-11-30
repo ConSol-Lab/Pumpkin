@@ -304,9 +304,8 @@ impl State {
     pub fn is_on_trail(&self, predicate: Predicate) -> bool {
         let trail_position = self.trail_position(predicate);
 
-        trail_position.is_some_and(|trail_position| {
-            self.assignments.trail[trail_position].predicate == predicate
-        })
+        trail_position
+            .is_some_and(|trail_position| self.assignments.trail[trail_position].covers(predicate))
     }
 
     /// Returns whether the trail position of the provided [`Predicate`].
@@ -754,11 +753,11 @@ impl State {
                 &mut reason_buffer,
             );
 
-            self.run_checker(
-                std::mem::take(&mut reason_buffer),
-                Some(entry.predicate),
-                &inference_code,
-            );
+            // A trail entry which removes a range of values propagates a disequality predicate
+            // for every removed value.
+            for propagated in entry.propagated_predicates() {
+                self.run_checker(reason_buffer.clone(), Some(propagated), &inference_code);
+            }
         }
     }
 
@@ -918,8 +917,9 @@ impl State {
         let trail_entry = self.assignments.get_trail_entry(trail_position);
 
         // We distinguish between three cases:
-        // 1) The predicate is explicitly present on the trail.
-        if trail_entry.predicate == predicate {
+        // 1) The predicate is explicitly present on the trail (possibly as one of the values
+        //    removed by a trail entry which removes a range of values).
+        if trail_entry.covers(predicate) {
             let reason_ref = trail_entry.reason?;
 
             let explanation_context = ExplanationContext::new(
@@ -1193,6 +1193,7 @@ mod tests {
     use crate::conjunction;
     use crate::containers::StorageKey;
     use crate::declare_inference_label;
+    use crate::engine::cp::reason::StoredReason;
     use crate::predicate;
     use crate::proof::InferenceCode;
     use crate::state::CurrentNogood;
@@ -1240,5 +1241,46 @@ mod tests {
         assert_eq!(state.lower_bound(x), 5);
         assert_eq!(state.statistics.sum_of_backjumps, 0);
         assert_eq!(state.statistics.num_backjumps, 0);
+    }
+
+    #[test]
+    fn values_removed_by_range_are_explained_by_its_reason() {
+        let mut state = State::default();
+        let y = state.new_interval_variable(0, 10, None);
+        let x = state.new_interval_variable(0, 10, None);
+
+        let tag = state.new_constraint_tag();
+        let slot = state.reason_store.new_slot();
+        let removed = state
+            .assignments
+            .remove_range_from_domain(
+                x,
+                0,
+                3,
+                Some(slot.reason_ref()),
+                &mut state.notification_engine,
+            )
+            .expect("non-empty domain");
+        assert!(removed);
+        let _ = slot.populate(
+            PropagatorId::create_from_index(0),
+            StoredReason::Eager(conjunction!([y >= 5]), InferenceCode::new(tag, TestLabel)),
+        );
+
+        // A value inside the range is explicitly on the trail, with the reason of the range.
+        assert!(state.is_on_trail(predicate!(x != 2)));
+        let mut buffer = vec![];
+        let inference_code =
+            state.get_propagation_reason(predicate!(x != 2), &mut buffer, CurrentNogood::empty());
+        assert!(inference_code.is_some());
+        assert_eq!(buffer, vec![predicate!(y >= 5)]);
+
+        // The lower-bound which was raised by the range is explained using the last removed
+        // value.
+        let mut buffer = vec![];
+        let inference_code =
+            state.get_propagation_reason(predicate!(x >= 4), &mut buffer, CurrentNogood::empty());
+        assert!(inference_code.is_none());
+        assert_eq!(buffer, vec![predicate!(x >= 3), predicate!(x != 3)]);
     }
 }
