@@ -5,6 +5,7 @@ use super::IntervalDefinitionPropagator;
 use super::domain_local_id;
 use super::literal_local_id;
 use crate::containers::HashMap;
+use crate::containers::KeyedVec;
 use crate::engine::Assignments;
 use crate::engine::notifications::DomainEvent;
 use crate::engine::notifications::DomainEvents;
@@ -42,11 +43,14 @@ pub(crate) struct IntervalLiterals {
     definitions: Vec<IntervalDefinition>,
     /// Maps the domain of an interval literal to the index of its definition.
     definition_of_literal: HashMap<DomainId, usize>,
-    /// Maps each interval variable to its slot; the interval variable is registered for events
-    /// once, using the slot (rather than once for every definition over it).
-    slot_of_domain: HashMap<DomainId, usize>,
+    /// Maps each interval variable to its slot (if it has one); the interval variable is
+    /// registered for events once, using the slot (rather than once for every definition over
+    /// it). It only grows up to the largest interval variable which has a definition.
+    slot_of_domain: KeyedVec<DomainId, Option<usize>>,
     /// For every slot, the indices of the definitions over the corresponding interval variable.
     definitions_per_slot: Vec<Vec<usize>>,
+    /// For every definition, the slot of its interval variable.
+    slot_of_definition: Vec<usize>,
 }
 
 impl IntervalLiterals {
@@ -63,8 +67,14 @@ impl IntervalLiterals {
     }
 
     /// Returns the indices of the definitions over the interval variable with the provided slot.
+    #[cfg(test)]
     pub(crate) fn definitions_over(&self, slot: usize) -> &[usize] {
         &self.definitions_per_slot[slot]
+    }
+
+    /// Returns the slot of the interval variable of the definition with the provided index.
+    pub(crate) fn slot_of(&self, index: usize) -> usize {
+        self.slot_of_definition[index]
     }
 
     /// Returns the definition of the provided literal domain, if it is an interval literal.
@@ -107,12 +117,13 @@ impl IntervalLiterals {
         let index = self.definitions.len();
 
         // The interval variable is only registered for the first definition over it.
-        let slot = match self.slot_of_domain.get(&domain) {
-            Some(&slot) => slot,
+        self.slot_of_domain.accomodate(domain, None);
+        let slot = match self.slot_of_domain[domain] {
+            Some(slot) => slot,
             None => {
                 let slot = self.definitions_per_slot.len();
                 self.definitions_per_slot.push(Vec::new());
-                let _ = self.slot_of_domain.insert(domain, slot);
+                self.slot_of_domain[domain] = Some(slot);
 
                 let domain_var = PropagatorVarId {
                     propagator: handle.propagator_id(),
@@ -131,6 +142,7 @@ impl IntervalLiterals {
             }
         };
         self.definitions_per_slot[slot].push(index);
+        self.slot_of_definition.push(slot);
 
         let literal_var = PropagatorVarId {
             propagator: handle.propagator_id(),

@@ -25,9 +25,13 @@
 //! Many definitions can be over the same `x`. Rather than registering `x` once for every
 //! definition (which would lead to one notification per definition for every event on `x`), `x`
 //! is registered once, and the propagator determines which definitions over `x` are affected by
-//! an event (see [`IntervalLiterals::definitions_over`]). To distinguish the events on `x` from
-//! those on the literals, `x` is registered with the [`LocalId`] `2 * s`, where `s` is the slot
-//! of `x`, and the literal of the definition with index `i` with the [`LocalId`] `2 * i + 1`.
+//! an event (see [`IntervalLiterals::slot_of`]). To distinguish the events on `x` from those on the
+//! literals, `x` is registered with the [`LocalId`] `2 * s`, where `s` is the slot of `x`, and the
+//! literal of the definition with index `i` with the [`LocalId`] `2 * i + 1`.
+//!
+//! Since events on `x` cannot affect definitions of which the literal is assigned, the propagator
+//! keeps track of the definitions over every `x` of which the literal is unassigned, and only
+//! considers these definitions for an event on `x`.
 
 mod definitions;
 mod propagator;

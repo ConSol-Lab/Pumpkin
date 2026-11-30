@@ -29,7 +29,7 @@ use crate::state::PropagationStatusCP;
 declare_inference_label!(pub(crate) IntervalLiteralDefinition);
 
 /// The [`LocalId`] with which the events on the interval variable with the provided slot are
-/// registered; see [`IntervalLiterals::definitions_over`].
+/// registered; see [`IntervalLiterals::slot_of`].
 pub(super) fn domain_local_id(slot: usize) -> LocalId {
     LocalId::from(2 * slot as u32)
 }
@@ -79,6 +79,9 @@ impl PropagatorConstructor for IntervalDefinitionPropagatorConstructor {
                 definitions_queue: Vec::default(),
                 is_in_definitions_queue: BitSet::default(),
                 num_known_definitions: 0,
+                active_per_slot: Vec::default(),
+                position_in_active: Vec::default(),
+                slot_of_definition: Vec::default(),
             },
         }
     }
@@ -95,9 +98,26 @@ pub(crate) struct IntervalDefinitionPropagator {
     /// module documentation.
     definitions_queue: Vec<usize>,
     is_in_definitions_queue: BitSet,
-    /// The number of definitions in the registry which have been added to the definitions queue.
+    /// The number of definitions in the registry which the propagator knows about; the other
+    /// definitions are discovered by [`IntervalDefinitionPropagator::discover_new_definitions`].
     num_known_definitions: usize,
+    /// For every slot, the (known) definitions over the interval variable of which the literal is
+    /// unassigned; only these definitions can be affected by events on the interval variable.
+    ///
+    /// A definition is removed when the event on its assigned literal is received, and added back
+    /// when the assignment of its literal is undone. Hence, it can briefly contain definitions of
+    /// which the literal is assigned, which is harmless since the event on the literal leads to
+    /// the propagation of the definition anyway.
+    active_per_slot: Vec<Vec<usize>>,
+    /// For every known definition, its position in `active_per_slot` (or [`NOT_ACTIVE`]).
+    position_in_active: Vec<usize>,
+    /// For every known definition, the slot of its interval variable (see
+    /// [`IntervalLiterals::slot_of`]).
+    slot_of_definition: Vec<usize>,
 }
+
+/// Indicates that a definition is not in `active_per_slot`.
+const NOT_ACTIVE: usize = usize::MAX;
 
 impl IntervalDefinitionPropagator {
     fn add_to_pending(&mut self, index: usize) {
@@ -112,6 +132,55 @@ impl IntervalDefinitionPropagator {
         }
     }
 
+    /// Adds the definitions which were added to the registry since the last call; they are added
+    /// to the definitions queue, and to the active definitions if their literal is unassigned.
+    fn discover_new_definitions(
+        &mut self,
+        assignments: &Assignments,
+        interval_literals: &IntervalLiterals,
+    ) {
+        for index in self.num_known_definitions..interval_literals.num_definitions() {
+            self.add_to_definitions_queue(index);
+
+            self.position_in_active.push(NOT_ACTIVE);
+            self.slot_of_definition
+                .push(interval_literals.slot_of(index));
+            let literal = interval_literals.definition(index).literal;
+            if assignments
+                .evaluate_predicate(literal.get_true_predicate())
+                .is_none()
+            {
+                self.activate(index);
+            }
+        }
+        self.num_known_definitions = interval_literals.num_definitions();
+    }
+
+    fn activate(&mut self, index: usize) {
+        if self.position_in_active[index] != NOT_ACTIVE {
+            return;
+        }
+        let slot = self.slot_of_definition[index];
+        if slot >= self.active_per_slot.len() {
+            self.active_per_slot.resize_with(slot + 1, Vec::new);
+        }
+        self.position_in_active[index] = self.active_per_slot[slot].len();
+        self.active_per_slot[slot].push(index);
+    }
+
+    fn deactivate(&mut self, index: usize) {
+        let position = self.position_in_active[index];
+        if position == NOT_ACTIVE {
+            return;
+        }
+        let slot = self.slot_of_definition[index];
+        let _ = self.active_per_slot[slot].swap_remove(position);
+        if let Some(&moved) = self.active_per_slot[slot].get(position) {
+            self.position_in_active[moved] = position;
+        }
+        self.position_in_active[index] = NOT_ACTIVE;
+    }
+
     /// Empties the definitions queue, moving the definitions which require propagation to the
     /// pending definitions.
     ///
@@ -121,10 +190,7 @@ impl IntervalDefinitionPropagator {
         assignments: &Assignments,
         interval_literals: &IntervalLiterals,
     ) -> bool {
-        for index in self.num_known_definitions..interval_literals.num_definitions() {
-            self.add_to_definitions_queue(index);
-        }
-        self.num_known_definitions = interval_literals.num_definitions();
+        self.discover_new_definitions(assignments, interval_literals);
 
         let mut moved_any = false;
         while let Some(index) = self.definitions_queue.pop() {
@@ -155,20 +221,21 @@ impl Propagator for IntervalDefinitionPropagator {
         local_id: LocalId,
         _: OpaqueDomainEvent,
     ) -> EnqueueDecision {
+        self.discover_new_definitions(context.assignments, context.interval_literals);
+
         match decode_local_id(local_id) {
             WatchedVariable::Domain { slot } => {
                 // The interval variable is registered once for all definitions over it, so we
-                // determine which of these definitions require propagation.
+                // determine which of these definitions require propagation. If the literal of a
+                // definition is assigned, then the definition has been (or will be, due to the
+                // event on the literal) propagated; afterwards, the events on the interval variable
+                // cannot lead to further propagations. Hence, only the active definitions are
+                // considered.
                 let mut enqueue = false;
-                for &index in context.interval_literals.definitions_over(slot) {
+                let num_active = self.active_per_slot.get(slot).map_or(0, Vec::len);
+                for position in 0..num_active {
+                    let index = self.active_per_slot[slot][position];
                     let definition = context.interval_literals.definition(index);
-
-                    // If the literal is assigned, then the definition has been (or will be, due to
-                    // the event on the literal) propagated; afterwards, the events on the interval
-                    // variable cannot lead to further propagations.
-                    if context.evaluate_literal(definition.literal).is_some() {
-                        continue;
-                    }
 
                     if requires_propagation(context.assignments, definition) {
                         self.add_to_pending(index);
@@ -184,6 +251,10 @@ impl Propagator for IntervalDefinitionPropagator {
             }
             WatchedVariable::Literal { definition: index } => {
                 let definition = context.interval_literals.definition(index);
+                if context.evaluate_literal(definition.literal).is_some() {
+                    self.deactivate(index);
+                }
+
                 if !requires_propagation(context.assignments, definition) {
                     return EnqueueDecision::Skip;
                 }
@@ -199,6 +270,11 @@ impl Propagator for IntervalDefinitionPropagator {
             panic!("only the literals are watched for backtrack events");
         };
         self.add_to_definitions_queue(index);
+
+        // A definition which is not known yet becomes active once it is discovered.
+        if index < self.num_known_definitions {
+            self.activate(index);
+        }
     }
 
     fn synchronise(&mut self, _: NotificationContext<'_>) {
@@ -604,5 +680,31 @@ mod tests {
             EnqueueDecision::Enqueue
         );
         assert_eq!(propagator.pending, vec![0]);
+    }
+
+    #[test]
+    fn assigned_literals_are_inactive_until_their_assignment_is_undone() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let first = state.get_propagation_context().interval_literal(x, 3, 6);
+        let _ = state.get_propagation_context().interval_literal(x, 5, 9);
+        state.propagate_to_fixed_point().unwrap();
+        let handle = state.interval_literals.handle().unwrap();
+
+        let active = |state: &State| {
+            let mut active = state.get_propagator(handle).unwrap().active_per_slot[0].clone();
+            active.sort();
+            active
+        };
+        assert_eq!(active(&state), vec![0, 1]);
+
+        state.new_checkpoint();
+        let _ = state.post(first.get_false_predicate()).unwrap();
+        state.propagate_to_fixed_point().unwrap();
+        assert_eq!(active(&state), vec![1]);
+
+        let _ = state.restore_to(0);
+        assert_eq!(active(&state), vec![0, 1]);
     }
 }
