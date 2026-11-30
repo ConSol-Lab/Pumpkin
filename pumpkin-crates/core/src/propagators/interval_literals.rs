@@ -30,6 +30,7 @@ use crate::basic_types::PropositionalConjunction;
 use crate::containers::HashMap;
 use crate::declare_inference_label;
 use crate::engine::Assignments;
+use crate::engine::notifications::DomainEvent;
 use crate::engine::notifications::DomainEvents;
 use crate::engine::notifications::NotificationEngine;
 use crate::predicate;
@@ -143,7 +144,13 @@ impl IntervalLiterals {
             propagator: handle.propagator_id(),
             variable: literal_local_id(index),
         };
-        notification_engine.register(domain, DomainEvents::ANY_INT.events(), domain_var);
+        // An assignment of the interval variable always coincides with a lower-bound or
+        // upper-bound event, so the definition does not need to be notified of it separately.
+        notification_engine.register(
+            domain,
+            DomainEvents::BOUNDS.events() | DomainEvent::Removal,
+            domain_var,
+        );
         notification_engine.register(literal_domain, DomainEvents::ASSIGN.events(), literal_var);
         notification_engine.watch_all_backtrack(
             literal_domain,
@@ -506,7 +513,6 @@ fn propagate_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::propagation::DomainEvent;
     use crate::state::State;
 
     #[test]
@@ -578,6 +584,26 @@ mod tests {
         }
         state.propagate_to_fixed_point().unwrap();
 
+        assert_eq!(state.get_literal_value(literal), Some(false));
+    }
+
+    #[test]
+    fn assigning_x_sets_literal() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let literal = state.get_propagation_context().interval_literal(x, 3, 6);
+        state.propagate_to_fixed_point().unwrap();
+
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x == 4)).unwrap();
+        state.propagate_to_fixed_point().unwrap();
+        assert_eq!(state.get_literal_value(literal), Some(true));
+
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x == 8)).unwrap();
+        state.propagate_to_fixed_point().unwrap();
         assert_eq!(state.get_literal_value(literal), Some(false));
     }
 
