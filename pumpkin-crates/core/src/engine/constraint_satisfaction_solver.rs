@@ -795,67 +795,74 @@ impl ConstraintSatisfactionSolver {
                 // In case we are not logging inferences, we only need to keep track
                 // of the root-level inferences to allow us to correctly finalize the
                 // proof.
-                let _ = self
-                    .unit_nogood_inference_codes
-                    .insert(entry.predicate, inference_code);
+                //
+                // A trail entry which removes a range of values propagates a disequality
+                // predicate for every removed value.
+                for propagated in entry.propagated_predicates() {
+                    let _ = self
+                        .unit_nogood_inference_codes
+                        .insert(propagated, inference_code.clone());
+                }
                 continue;
             }
 
-            let propagated = entry.predicate;
-
-            // The proof inference for the propagation `R -> l` is `R /\ ~l -> false`.
-            let inference_premises = reason.iter().copied().chain(std::iter::once(!propagated));
-            let _ = self.internal_parameters.proof_log.log_inference(
-                &mut self.state.constraint_tags,
-                inference_code,
-                inference_premises,
-                None,
-                &self.state.variable_names,
-                &self.state.assignments,
-            );
-
-            // Since inference steps are only related to the nogood they directly precede,
-            // facts derived at the root are also logged as nogoods so they can be used in the
-            // derivation of other nogoods.
-            //
-            // In case we are logging hints, we must therefore identify what proof steps contribute
-            // to the derivation of the current nogood, and therefore are in the premise of the
-            // previously logged inference. These proof steps are necessarily unit nogoods, and
-            // therefore we recursively look up which unit nogoods are involved in the premise of
-            // the inference.
-
-            let mut to_explain: VecDeque<Predicate> = reason.iter().copied().collect();
-
-            while let Some(premise) = to_explain.pop_front() {
-                pumpkin_assert_simple!(
-                    self.state
-                        .truth_value(premise)
-                        .expect("Expected predicate to hold")
+            // A trail entry which removes a range of values propagates a disequality predicate for
+            // every removed value; each of these is logged separately.
+            for propagated in entry.propagated_predicates() {
+                // The proof inference for the propagation `R -> l` is `R /\ ~l -> false`.
+                let inference_premises = reason.iter().copied().chain(std::iter::once(!propagated));
+                let _ = self.internal_parameters.proof_log.log_inference(
+                    &mut self.state.constraint_tags,
+                    inference_code.clone(),
+                    inference_premises,
+                    None,
+                    &self.state.variable_names,
+                    &self.state.assignments,
                 );
 
-                let mut context = RootExplanationContext {
-                    proof_log: &mut self.internal_parameters.proof_log,
-                    unit_nogood_inference_codes: &self.unit_nogood_inference_codes,
-                    state: &mut self.state,
-                };
+                // Since inference steps are only related to the nogood they directly precede,
+                // facts derived at the root are also logged as nogoods so they can be used in the
+                // derivation of other nogoods.
+                //
+                // In case we are logging hints, we must therefore identify what proof steps
+                // contribute to the derivation of the current nogood, and therefore are in the
+                // premise of the previously logged inference. These proof steps are necessarily
+                // unit nogoods, and therefore we recursively look up which unit nogoods are
+                // involved in the premise of the inference.
 
-                explain_root_assignment(&mut context, premise);
-            }
+                let mut to_explain: VecDeque<Predicate> = reason.iter().copied().collect();
 
-            // Log the nogood which adds the root-level knowledge to the proof.
-            let constraint_tag = self.internal_parameters.proof_log.log_deduction(
-                [!propagated],
-                &self.state.variable_names,
-                &mut self.state.constraint_tags,
-                &self.state.assignments,
-            );
+                while let Some(premise) = to_explain.pop_front() {
+                    pumpkin_assert_simple!(
+                        self.state
+                            .truth_value(premise)
+                            .expect("Expected predicate to hold")
+                    );
 
-            if let Ok(constraint_tag) = constraint_tag {
-                let inference_code = InferenceCode::new(constraint_tag, NogoodLabel);
+                    let mut context = RootExplanationContext {
+                        proof_log: &mut self.internal_parameters.proof_log,
+                        unit_nogood_inference_codes: &self.unit_nogood_inference_codes,
+                        state: &mut self.state,
+                    };
 
-                let _ = self
-                    .unit_nogood_inference_codes
-                    .insert(propagated, inference_code);
+                    explain_root_assignment(&mut context, premise);
+                }
+
+                // Log the nogood which adds the root-level knowledge to the proof.
+                let constraint_tag = self.internal_parameters.proof_log.log_deduction(
+                    [!propagated],
+                    &self.state.variable_names,
+                    &mut self.state.constraint_tags,
+                    &self.state.assignments,
+                );
+
+                if let Ok(constraint_tag) = constraint_tag {
+                    let inference_code = InferenceCode::new(constraint_tag, NogoodLabel);
+
+                    let _ = self
+                        .unit_nogood_inference_codes
+                        .insert(propagated, inference_code);
+                }
             }
         }
     }
