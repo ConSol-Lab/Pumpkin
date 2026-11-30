@@ -512,7 +512,7 @@ impl ConflictAnalysisContext<'_> {
 
         match conflict.trigger_predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                unreachable!("the trigger predicate is the predicate of a trail entry")
             }
             PredicateType::LowerBound => {
                 // The last trail entry was a lower-bound propagation meaning that the empty domain

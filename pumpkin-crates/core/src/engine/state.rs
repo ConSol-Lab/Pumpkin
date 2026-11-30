@@ -1105,6 +1105,13 @@ impl State {
         // 2) The predicate is true due to a propagation, and not explicitly on the trail.
         // It is necessary to further analyse what was the reason for setting the predicate true.
         else {
+            // An interval predicate is never explicitly on the trail; it is decomposed into
+            // predicates over single values.
+            if predicate.is_interval_predicate() {
+                self.decompose_interval_predicate(predicate, trail_position, reason_buffer);
+                return None;
+            }
+
             // The reason for propagation depends on:
             // 1) The predicate on the trail at the moment the input predicate became true, and
             // 2) The input predicate.
@@ -1342,6 +1349,51 @@ impl State {
 }
 
 impl State {
+    /// Adds predicates over single values to `reason_buffer` which imply the provided interval
+    /// predicate, and which were true at the provided trail position (at which the interval
+    /// predicate became true).
+    fn decompose_interval_predicate(
+        &self,
+        predicate: Predicate,
+        trail_position: usize,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+    ) {
+        let domain = predicate.get_domain();
+        let (lower_bound, upper_bound) = self.assignments.interval(predicate);
+
+        match predicate.get_predicate_type() {
+            PredicateType::InInterval => reason_buffer.extend([
+                predicate!(domain >= lower_bound),
+                predicate!(domain <= upper_bound),
+            ]),
+            PredicateType::NotInInterval => {
+                let domain_lower_bound = self
+                    .assignments
+                    .get_lower_bound_at_trail_position(domain, trail_position);
+                let domain_upper_bound = self
+                    .assignments
+                    .get_upper_bound_at_trail_position(domain, trail_position);
+
+                if domain_upper_bound < lower_bound {
+                    reason_buffer.extend([predicate!(domain <= lower_bound - 1)]);
+                } else if domain_lower_bound > upper_bound {
+                    reason_buffer.extend([predicate!(domain >= upper_bound + 1)]);
+                } else {
+                    // A bound within the interval would be a value of the interval which is in
+                    // the domain, so the interval lies strictly within the bounds and all of its
+                    // values are holes.
+                    pumpkin_assert_moderate!(
+                        domain_lower_bound < lower_bound && upper_bound < domain_upper_bound
+                    );
+                    reason_buffer.extend(
+                        (lower_bound..=upper_bound).map(|value| predicate!(domain != value)),
+                    );
+                }
+            }
+            _ => unreachable!("{predicate} is not an interval predicate"),
+        }
+    }
+
     pub fn get_domains(&mut self) -> Domains<'_> {
         Domains::new(&self.assignments, &mut self.trailed_values)
     }
@@ -1413,6 +1465,55 @@ mod tests {
         assert_eq!(state.lower_bound(x), 5);
         assert_eq!(state.statistics.sum_of_backjumps, 0);
         assert_eq!(state.statistics.num_backjumps, 0);
+    }
+
+    #[test]
+    fn interval_predicates_are_decomposed_into_predicates_over_single_values() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+        let not_in = state.assignments.not_in_interval_predicate(x, 3, 6);
+
+        let reason_of = |state: &mut State, predicate: crate::predicates::Predicate| {
+            let mut buffer = vec![];
+            let inference_code =
+                state.get_propagation_reason(predicate, &mut buffer, CurrentNogood::empty());
+            assert!(inference_code.is_none());
+            buffer
+        };
+
+        // All values of the interval are holes.
+        state.new_checkpoint();
+        for value in 3..=6 {
+            let _ = state.post(predicate!(x != value)).expect("no conflict");
+        }
+        assert_eq!(
+            reason_of(&mut state, not_in),
+            (3..=6)
+                .map(|value| predicate!(x != value))
+                .collect::<Vec<_>>()
+        );
+
+        // The upper-bound lies below the interval.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x <= 1)).expect("no conflict");
+        assert_eq!(reason_of(&mut state, not_in), vec![predicate!(x <= 2)]);
+
+        // The lower-bound lies above the interval.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 8)).expect("no conflict");
+        assert_eq!(reason_of(&mut state, not_in), vec![predicate!(x >= 7)]);
+
+        // The domain lies within the interval.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 4)).expect("no conflict");
+        let _ = state.post(predicate!(x <= 5)).expect("no conflict");
+        assert_eq!(
+            reason_of(&mut state, !not_in),
+            vec![predicate!(x >= 3), predicate!(x <= 6)]
+        );
     }
 
     #[test]

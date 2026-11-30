@@ -54,6 +54,10 @@ struct IterativeDomain {
     upper_bound: Option<Predicate>,
     /// The right-hand sides of the not-equals predicates.
     not_equals: HashSet<i32>,
+    /// The interval predicates; these are not used for minimisation (they are neither removed nor
+    /// used to remove other predicates), but they are part of the minimal form (see
+    /// [`IterativeMinimiser::minimal_predicates`]).
+    interval_predicates: Vec<Predicate>,
 }
 
 /// The induced domain of the root-level predicates of the working nogood.
@@ -91,6 +95,7 @@ impl IterativeDomain {
             lower_bound: None,
             upper_bound: None,
             not_equals: HashSet::default(),
+            interval_predicates: Vec::new(),
         }
     }
 
@@ -254,6 +259,13 @@ impl IterativeMinimiser {
             return;
         }
 
+        if predicate.is_interval_predicate() {
+            entry
+                .interval_predicates
+                .retain(|&interval_predicate| interval_predicate != predicate);
+            return;
+        }
+
         if entry.lower_bound == Some(predicate) {
             entry.lower_bound = None;
         }
@@ -276,7 +288,7 @@ impl IterativeMinimiser {
 
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                entry.interval_predicates.push(predicate);
             }
             PredicateType::LowerBound => {
                 pumpkin_assert_simple!(entry.lower_bound.is_none());
@@ -307,6 +319,12 @@ impl IterativeMinimiser {
         predicate: Predicate,
         context: &ConflictAnalysisContext,
     ) {
+        // An interval predicate which is true at the root is not used to tighten the root domain;
+        // like any root-level predicate, it is not part of the nogood.
+        if predicate.is_interval_predicate() {
+            return;
+        }
+
         let domain = predicate.get_domain();
         let entry = self
             .domains
@@ -321,7 +339,7 @@ impl IterativeMinimiser {
         let value = predicate.get_right_hand_side();
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                unreachable!("interval predicates are not applied as root-level predicates")
             }
             PredicateType::LowerBound => {
                 entry.root_domain.root_lower_bound = entry.root_domain.root_lower_bound.max(value)
@@ -391,6 +409,7 @@ impl IterativeMinimiser {
                     .filter(move |&&hole| lower_bound < hole && hole < upper_bound)
                     .map(move |&hole| predicate!(domain != hole)),
             )
+            .chain(entry.interval_predicates.iter().copied())
     }
 
     /// Logs the root-level inferences to the proof.
@@ -416,6 +435,11 @@ impl IterativeMinimiser {
         predicate: Predicate,
         context: &mut ConflictAnalysisContext,
     ) -> ProcessingResult {
+        // Interval predicates are not used for minimisation.
+        if predicate.is_interval_predicate() {
+            return ProcessingResult::NotRedundant;
+        }
+
         let domain = predicate.get_domain();
         let Some(entry) = self.domains.get(&domain).filter(|entry| !entry.is_empty()) else {
             return ProcessingResult::NotRedundant;
@@ -439,7 +463,7 @@ impl IterativeMinimiser {
 
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                unreachable!("interval predicates are not used for minimisation")
             }
             PredicateType::LowerBound => {
                 if predicate.get_right_hand_side() == upper_bound {

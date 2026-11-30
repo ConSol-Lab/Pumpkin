@@ -70,6 +70,13 @@ impl NogoodMinimiser for SemanticMinimiser {
         self.clean_up();
         self.apply_predicates(nogood);
 
+        // Interval predicates are not used for minimisation; they are kept as they are.
+        let interval_predicates: Vec<Predicate> = nogood
+            .iter()
+            .filter(|predicate| predicate.is_interval_predicate())
+            .copied()
+            .collect();
+
         let len_before = nogood.len();
 
         // Compile the nogood based on the internal state.
@@ -89,6 +96,7 @@ impl NogoodMinimiser for SemanticMinimiser {
             );
         }
         *nogood = self.helper.clone();
+        nogood.extend(interval_predicates);
 
         if self.mode == SemanticMinimisationMode::EnableEqualityMerging {
             self.statistics
@@ -108,6 +116,10 @@ impl SemanticMinimiser {
         // Apply the predicates to the domains in a straight-forward way.
         // Later we will take into account the effect of holes on the domain.
         for predicate in nogood {
+            if predicate.is_interval_predicate() {
+                continue;
+            }
+
             self.present_ids.insert(predicate.get_domain());
 
             let domain_id = predicate.get_domain();
@@ -115,7 +127,7 @@ impl SemanticMinimiser {
 
             match predicate.get_predicate_type() {
                 PredicateType::NotInInterval | PredicateType::InInterval => {
-                    unimplemented!("interval predicates are not supported here yet")
+                    unreachable!("interval predicates are skipped")
                 }
                 PredicateType::LowerBound => {
                     self.domains[domain_id].tighten_lower_bound(value);

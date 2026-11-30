@@ -246,10 +246,21 @@ impl AnalysisMode {
                 // `[x >= 4] /\ [x != 4] /\ [x != 5]` becomes `[x >= 6]`). Note that the predicates
                 // in the nogood are not necessarily minimal, since the iterative minimiser does not
                 // merge predicates if the merged predicate would be the next to be resolved upon.
-                let mut predicates = predicates.into_iter().peekable();
-                let Some(domain) = predicates.peek().map(|predicate| predicate.get_domain()) else {
+                let predicates: Vec<Predicate> = predicates.into_iter().collect();
+                let Some(domain) = predicates.first().map(|predicate| predicate.get_domain())
+                else {
                     return true;
                 };
+
+                // Extended nogood propagation does not reason about interval predicates over the
+                // propagated variable; it then falls back to unit propagation, which can only
+                // propagate if the interval predicate is the only predicate over the variable.
+                if predicates
+                    .iter()
+                    .any(|predicate| predicate.is_interval_predicate())
+                {
+                    return predicates.len() == 1;
+                }
 
                 // First, we compute the bounds described by the predicates, where the holes
                 // adjacent to the bounds are merged into them.
@@ -266,7 +277,7 @@ impl AnalysisMode {
                     let value = predicate.get_right_hand_side();
                     match predicate.get_predicate_type() {
                         PredicateType::NotInInterval | PredicateType::InInterval => {
-                            unimplemented!("interval predicates are not supported here yet")
+                            unreachable!("interval predicates are handled above")
                         }
                         PredicateType::LowerBound => lower_bound = lower_bound.max(value),
                         PredicateType::UpperBound => upper_bound = upper_bound.min(value),

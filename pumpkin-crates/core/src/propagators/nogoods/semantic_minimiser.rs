@@ -56,6 +56,13 @@ impl SemanticMinimiser {
         self.clean_up();
         self.apply_predicates(nogood);
 
+        // Interval predicates are not used for minimisation; they are kept as they are.
+        let interval_predicates: Vec<Predicate> = nogood
+            .iter()
+            .filter(|predicate| predicate.is_interval_predicate())
+            .copied()
+            .collect();
+
         let len_before = nogood.len();
 
         // Compile the nogood based on the internal state.
@@ -73,6 +80,7 @@ impl SemanticMinimiser {
             );
         }
         *nogood = self.helper.clone();
+        nogood.extend(interval_predicates);
 
         self.statistics
             .average_number_of_removed_atomic_constraints_semantic
@@ -85,6 +93,10 @@ impl SemanticMinimiser {
         // Apply the predicates to the domains in a straight-forward way.
         // Later we will take into account the effect of holes on the domain.
         for predicate in nogood {
+            if predicate.is_interval_predicate() {
+                continue;
+            }
+
             self.present_ids.insert(predicate.get_domain());
 
             let domain_id = predicate.get_domain();
@@ -92,7 +104,7 @@ impl SemanticMinimiser {
 
             match predicate.get_predicate_type() {
                 PredicateType::NotInInterval | PredicateType::InInterval => {
-                    unimplemented!("interval predicates are not supported here yet")
+                    unreachable!("interval predicates are skipped")
                 }
                 PredicateType::LowerBound => {
                     self.domains[domain_id].tighten_lower_bound(value);
@@ -266,5 +278,28 @@ impl SimpleIntegerDomain {
                 description.push(predicate![domain_id != *hole])
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::predicate;
+
+    #[test]
+    fn interval_predicates_are_kept() {
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        let y = assignments.grow(0, 10);
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+        let y_not_in = assignments.not_in_interval_predicate(y, 3, 6);
+
+        let mut nogood = vec![predicate!(x >= 2), not_in, predicate!(x >= 1), y_not_in];
+        SemanticMinimiser::default().minimise_internal(&assignments, &mut nogood);
+
+        nogood.sort();
+        let mut expected = vec![predicate!(x >= 2), not_in, y_not_in];
+        expected.sort();
+        assert_eq!(nogood, expected);
     }
 }
