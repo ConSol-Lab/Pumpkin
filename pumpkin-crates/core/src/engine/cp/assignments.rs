@@ -1,4 +1,5 @@
 use crate::basic_types::Trail;
+use crate::containers::HashMap;
 use crate::containers::KeyedVec;
 use crate::engine::cp::reason::ReasonRef;
 use crate::engine::notifications::NotificationEngine;
@@ -25,6 +26,12 @@ pub struct Assignments {
     /// A buffer for the runs of values which are removed by
     /// [`Assignments::remove_range_from_domain`], to avoid allocating a new vector every time.
     runs_buffer: Vec<(i32, i32)>,
+    /// The intervals `[a, b]` of the interval predicates (see [`Predicate`]); the identifier of
+    /// an interval is its index. An interval does not depend on the domain, so the same
+    /// identifier is used for the same interval over different domains.
+    intervals: Vec<(i32, i32)>,
+    /// Maps an interval to its identifier.
+    interval_ids: HashMap<(i32, i32), u32>,
 }
 
 impl Default for Assignments {
@@ -35,6 +42,8 @@ impl Default for Assignments {
             domains: Default::default(),
             pruned_values: 0,
             runs_buffer: Vec::default(),
+            intervals: Vec::default(),
+            interval_ids: HashMap::default(),
         };
 
         // As a convention, we allocate a dummy domain_id=0, which represents a 0-1 variable that is
@@ -48,6 +57,82 @@ impl Default for Assignments {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EmptyDomain;
+
+/// Methods concerning interval predicates; see [`Predicate`].
+impl Assignments {
+    /// Returns the interval predicate `[domain not in [lower_bound, upper_bound]]`; its negation
+    /// is `[domain in [lower_bound, upper_bound]]`.
+    #[allow(unused, reason = "Will be used to propagate interval predicates")]
+    pub(crate) fn not_in_interval_predicate(
+        &mut self,
+        domain: DomainId,
+        lower_bound: i32,
+        upper_bound: i32,
+    ) -> Predicate {
+        pumpkin_assert_simple!(
+            lower_bound < upper_bound,
+            "an interval predicate should contain at least two values"
+        );
+
+        let interval_id = *self
+            .interval_ids
+            .entry((lower_bound, upper_bound))
+            .or_insert_with(|| {
+                self.intervals.push((lower_bound, upper_bound));
+                (self.intervals.len() - 1) as u32
+            });
+
+        Predicate::new_interval(domain, PredicateType::NotInInterval, interval_id)
+    }
+
+    /// Returns the interval `[a, b]` of the provided interval predicate.
+    pub(crate) fn interval(&self, predicate: Predicate) -> (i32, i32) {
+        self.intervals[predicate.interval_id() as usize]
+    }
+
+    /// Rewrites an interval predicate into the predicates over single values which it is
+    /// equivalent to; other predicates are returned unchanged.
+    ///
+    /// - `[x not in [a, b]]` is rewritten to `[x != v]` for all `v` in `[a, b]`
+    /// - `[x in [a, b]]` is rewritten to `[x >= a] /\ [x <= b]`
+    #[allow(unused, reason = "Used when checking propagations")]
+    pub(crate) fn expand_interval_predicate(&self, predicate: Predicate) -> Vec<Predicate> {
+        let domain = predicate.get_domain();
+        match predicate.get_predicate_type() {
+            PredicateType::NotInInterval => {
+                let (lower_bound, upper_bound) = self.interval(predicate);
+                (lower_bound..=upper_bound)
+                    .map(|value| predicate!(domain != value))
+                    .collect()
+            }
+            PredicateType::InInterval => {
+                let (lower_bound, upper_bound) = self.interval(predicate);
+                vec![
+                    predicate!(domain >= lower_bound),
+                    predicate!(domain <= upper_bound),
+                ]
+            }
+            _ => vec![predicate],
+        }
+    }
+
+    /// Determines whether `[domain not in [a, b]]` holds, where `[a, b]` is the interval of the
+    /// provided interval predicate; returns `None` if it is not assigned yet.
+    fn evaluate_not_in_interval(&self, predicate: Predicate) -> Option<bool> {
+        let domain = predicate.get_domain();
+        let (lower_bound, upper_bound) = self.interval(predicate);
+
+        if !self.contains_any_in_range(domain, lower_bound, upper_bound) {
+            Some(true)
+        } else if lower_bound <= self.get_lower_bound(domain)
+            && self.get_upper_bound(domain) <= upper_bound
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
 
 impl Assignments {
     #[allow(unused, reason = "Could be used in the future")]
@@ -725,6 +810,9 @@ impl Assignments {
         let value = predicate.get_right_hand_side();
 
         let update_took_place = match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => self.tighten_lower_bound(domain_id, value, reason)?,
             PredicateType::UpperBound => self.tighten_upper_bound(domain_id, value, reason)?,
             PredicateType::NotEqual => {
@@ -756,6 +844,8 @@ impl Assignments {
         let value = predicate.get_right_hand_side();
 
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval => self.evaluate_not_in_interval(predicate),
+            PredicateType::InInterval => self.evaluate_not_in_interval(!predicate).map(|v| !v),
             PredicateType::LowerBound => {
                 if self.get_lower_bound(domain_id) >= value {
                     Some(true)
@@ -810,6 +900,9 @@ impl Assignments {
         let value = predicate.get_right_hand_side();
 
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 if self.get_lower_bound_at_trail_position(domain_id, trail_position) >= value {
                     Some(true)
@@ -1552,6 +1645,9 @@ impl IntegerDomain {
     fn undo_trail_entry(&mut self, entry: &ConstraintProgrammingTrailEntry) {
         let domain_id = entry.predicate.get_domain();
         match entry.predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 pumpkin_assert_moderate!(domain_id == self.id);
 
@@ -1624,6 +1720,9 @@ impl IntegerDomain {
         let value = predicate.get_right_hand_side();
 
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 // Recall that by the nature of the updates,
                 // the updates are stored in increasing order of the lower bound.
@@ -1800,6 +1899,115 @@ impl Iterator for IntegerDomainIterator<'_> {
 mod tests {
     use super::*;
     use crate::engine::notifications::DomainEvent;
+
+    #[test]
+    fn interval_predicates_over_the_same_interval_share_the_interval() {
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        let y = assignments.grow(0, 10);
+
+        let x_not_in = assignments.not_in_interval_predicate(x, 3, 6);
+        let y_not_in = assignments.not_in_interval_predicate(y, 3, 6);
+        let x_not_in_other = assignments.not_in_interval_predicate(x, 3, 7);
+
+        assert_eq!(x_not_in.get_domain(), x);
+        assert_eq!(x_not_in.get_predicate_type(), PredicateType::NotInInterval);
+        assert_eq!(x_not_in.interval_id(), y_not_in.interval_id());
+        assert_ne!(x_not_in, y_not_in);
+        assert_ne!(x_not_in.interval_id(), x_not_in_other.interval_id());
+        assert_eq!(assignments.interval(x_not_in), (3, 6));
+        assert_eq!(assignments.interval(x_not_in_other), (3, 7));
+    }
+
+    #[test]
+    fn negating_an_interval_predicate_flips_its_type() {
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+        let in_interval = !not_in;
+
+        assert_eq!(in_interval.get_predicate_type(), PredicateType::InInterval);
+        assert_eq!(in_interval.get_domain(), x);
+        assert_eq!(assignments.interval(in_interval), (3, 6));
+        assert_eq!(!in_interval, not_in);
+        assert!(not_in.is_mutually_exclusive_with(in_interval));
+        assert!(not_in.implies(not_in));
+        assert!(!not_in.implies(predicate!(x != 3)));
+        assert!(!predicate!(x != 3).implies(not_in));
+    }
+
+    #[test]
+    fn interval_predicate_over_the_largest_domain_id_keeps_its_domain() {
+        let domain = DomainId::new((1 << 29) - 1);
+        let not_in = Predicate::new_interval(domain, PredicateType::NotInInterval, 7);
+
+        assert_eq!(not_in.get_domain(), domain);
+        assert_eq!((!not_in).get_domain(), domain);
+        assert_eq!(not_in.interval_id(), 7);
+    }
+
+    #[test]
+    fn interval_predicate_is_evaluated_from_the_domain() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+
+        assert_eq!(assignments.evaluate_predicate(not_in), None);
+        assert_eq!(assignments.evaluate_predicate(!not_in), None);
+
+        // All values of the interval are removed.
+        assignments.new_checkpoint();
+        for value in 3..=6 {
+            let _ = assignments
+                .post_predicate(predicate!(x != value), None, &mut notification_engine)
+                .expect("non-empty domain");
+        }
+        assert_eq!(assignments.evaluate_predicate(not_in), Some(true));
+        assert_eq!(assignments.evaluate_predicate(!not_in), Some(false));
+
+        // The domain lies within the interval.
+        let _ = assignments.synchronise(0, &mut notification_engine);
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x >= 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignments
+            .post_predicate(predicate!(x <= 6), None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert_eq!(assignments.evaluate_predicate(not_in), Some(false));
+        assert_eq!(assignments.evaluate_predicate(!not_in), Some(true));
+
+        // The domain lies below the interval.
+        let _ = assignments.synchronise(0, &mut notification_engine);
+        assignments.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x <= 2), None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert_eq!(assignments.evaluate_predicate(not_in), Some(true));
+        assert_eq!(assignments.evaluate_predicate(!not_in), Some(false));
+    }
+
+    #[test]
+    fn interval_predicates_are_expanded_into_predicates_over_single_values() {
+        let mut assignments = Assignments::default();
+        let x = assignments.grow(0, 10);
+        let not_in = assignments.not_in_interval_predicate(x, 3, 5);
+
+        assert_eq!(
+            assignments.expand_interval_predicate(not_in),
+            vec![predicate!(x != 3), predicate!(x != 4), predicate!(x != 5)]
+        );
+        assert_eq!(
+            assignments.expand_interval_predicate(!not_in),
+            vec![predicate!(x >= 3), predicate!(x <= 5)]
+        );
+        assert_eq!(
+            assignments.expand_interval_predicate(predicate!(x >= 2)),
+            vec![predicate!(x >= 2)]
+        );
+    }
 
     #[test]
     fn jump_in_bound_change_lower_and_upper_bound_event_backtrack() {

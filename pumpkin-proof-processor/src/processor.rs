@@ -703,6 +703,9 @@ fn convert_predicate_to_proof_atomic(
         PredicateType::UpperBound => IntComparison::LessEqual,
         PredicateType::NotEqual => IntComparison::NotEqual,
         PredicateType::Equal => IntComparison::Equal,
+        PredicateType::NotInInterval | PredicateType::InInterval => {
+            unreachable!("interval predicates are not used when logging a proof")
+        }
     };
 
     let value = predicate.get_right_hand_side();

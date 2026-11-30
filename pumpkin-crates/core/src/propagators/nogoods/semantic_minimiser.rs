@@ -91,6 +91,9 @@ impl SemanticMinimiser {
             let value = predicate.get_right_hand_side();
 
             match predicate.get_predicate_type() {
+                PredicateType::NotInInterval | PredicateType::InInterval => {
+                    unimplemented!("interval predicates are not supported here yet")
+                }
                 PredicateType::LowerBound => {
                     self.domains[domain_id].tighten_lower_bound(value);
                 }

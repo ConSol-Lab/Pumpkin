@@ -5,6 +5,7 @@ use crate::engine::Assignments;
 use crate::engine::variables::DomainId;
 use crate::predicate;
 use crate::propagation::DomainEvent;
+use crate::pumpkin_assert_simple;
 
 /// Representation of a domain operation, also known as an atomic constraint. It is a triple
 /// ([`DomainId`], [`PredicateType`], value).
@@ -19,27 +20,64 @@ use crate::propagation::DomainEvent;
 ///
 /// From the order, we get the lower-bound predicates first, ordered by non-decreasing bound, then
 /// the (not-)equal predicates, ordered by non-decreasing bound, then the upper-bound predicates,
-/// ordered by non-increasing bounds.
+/// ordered by non-increasing bounds. Interval predicates come after these, ordered by type and the
+/// identifier of their interval.
+///
+/// ## Interval predicates
+/// Besides the predicates over a single value, there are the interval predicates
+/// `[x not in [a, b]]` ([`PredicateType::NotInInterval`]) and `[x in [a, b]]`
+/// ([`PredicateType::InInterval`]), which are each other's negation. Their right-hand side is the
+/// identifier of the interval `[a, b]`, which is stored in the `Assignments` of the solver; these
+/// are thus required to determine the meaning of an interval predicate.
 #[derive(Clone, PartialEq, Eq, Copy, Hash)]
 pub struct Predicate {
-    /// The two most significant bits of the id stored in the [`Predicate`] contains the type of
+    /// The three most significant bits of the id stored in the [`Predicate`] contain the type of
     /// predicate.
     id: u32,
     value: i32,
 }
 
+/// The number of bits of the id of a [`Predicate`] which are used for the [`DomainId`].
+const DOMAIN_BITS: u32 = 29;
+const DOMAIN_MASK: u32 = (1 << DOMAIN_BITS) - 1;
+
 const LOWER_BOUND_CODE: u8 = PredicateType::LowerBound as u8;
 const UPPER_BOUND_CODE: u8 = PredicateType::UpperBound as u8;
 const NOT_EQUAL_CODE: u8 = PredicateType::NotEqual as u8;
 const EQUAL_CODE: u8 = PredicateType::Equal as u8;
+const NOT_IN_INTERVAL_CODE: u8 = PredicateType::NotInInterval as u8;
+const IN_INTERVAL_CODE: u8 = PredicateType::InInterval as u8;
 
 impl Predicate {
     /// Creates a new [`Predicate`] (also known as atomic constraint) which represents a domain
     /// operation.
     pub fn new(id: DomainId, predicate_type: PredicateType, value: i32) -> Self {
         let code = predicate_type as u8;
-        let id = id.id() | (code as u32) << 30;
+        let id = id.id() | (code as u32) << DOMAIN_BITS;
         Self { id, value }
+    }
+
+    /// Creates the interval predicate of the provided type (which should be either
+    /// [`PredicateType::NotInInterval`] or [`PredicateType::InInterval`]) over the interval with
+    /// the provided identifier; see [`Assignments::not_in_interval_predicate`].
+    pub(crate) fn new_interval(
+        id: DomainId,
+        predicate_type: PredicateType,
+        interval_id: u32,
+    ) -> Self {
+        pumpkin_assert_simple!(predicate_type.is_interval());
+        Predicate::new(id, predicate_type, interval_id as i32)
+    }
+
+    /// Returns whether this is an interval predicate (see [`Predicate`]).
+    pub fn is_interval_predicate(&self) -> bool {
+        self.get_predicate_type().is_interval()
+    }
+
+    /// Returns the identifier of the interval of an interval predicate.
+    pub(crate) fn interval_id(&self) -> u32 {
+        pumpkin_assert_simple!(self.is_interval_predicate());
+        self.value as u32
     }
 
     /// Returns `true` if `self` implies `other`.
@@ -54,10 +92,18 @@ impl Predicate {
     /// assert!(predicate![x >= 5].implies(predicate![x != 1]));
     /// assert!(predicate![x == 5].implies(predicate![x <= 5]));
     /// ```
+    ///
+    /// For interval predicates, this does not consider the meaning of the interval (which is only
+    /// known to the `Assignments` of the solver); an interval predicate only implies itself, and is
+    /// only implied by itself.
     pub fn implies(&self, other: Predicate) -> bool {
         if self.get_domain() != other.get_domain() {
             // Predicates only imply other predicates on the same domain.
             return false;
+        }
+
+        if self.is_interval_predicate() || other.is_interval_predicate() {
+            return *self == other;
         }
 
         match self.get_predicate_type() {
@@ -67,6 +113,9 @@ impl Predicate {
                 }
                 PredicateType::NotEqual => self.get_right_hand_side() > other.get_right_hand_side(),
                 PredicateType::UpperBound | PredicateType::Equal => false,
+                PredicateType::NotInInterval | PredicateType::InInterval => {
+                    unreachable!("interval predicates are handled above")
+                }
             },
             PredicateType::UpperBound => match other.get_predicate_type() {
                 PredicateType::UpperBound => {
@@ -74,6 +123,9 @@ impl Predicate {
                 }
                 PredicateType::NotEqual => self.get_right_hand_side() < other.get_right_hand_side(),
                 PredicateType::LowerBound | PredicateType::Equal => false,
+                PredicateType::NotInInterval | PredicateType::InInterval => {
+                    unreachable!("interval predicates are handled above")
+                }
             },
             PredicateType::NotEqual => {
                 other.get_predicate_type() == PredicateType::NotEqual
@@ -90,12 +142,18 @@ impl Predicate {
                     self.get_right_hand_side() != other.get_right_hand_side()
                 }
                 PredicateType::Equal => self.get_right_hand_side() == other.get_right_hand_side(),
+                PredicateType::NotInInterval | PredicateType::InInterval => {
+                    unreachable!("interval predicates are handled above")
+                }
             },
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unreachable!("interval predicates are handled above")
+            }
         }
     }
 
     fn get_type_code(&self) -> u8 {
-        (self.id >> 30) as u8
+        (self.id >> DOMAIN_BITS) as u8
     }
 
     pub fn get_predicate_type(&self) -> PredicateType {
@@ -118,7 +176,11 @@ impl Ord for Predicate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.get_domain().cmp(&other.get_domain()) {
             std::cmp::Ordering::Equal => {
-                if self.is_bound_predicate() || other.is_bound_predicate() {
+                if self.is_bound_predicate()
+                    || other.is_bound_predicate()
+                    || self.is_interval_predicate()
+                    || other.is_interval_predicate()
+                {
                     match self.get_type_code().cmp(&other.get_type_code()) {
                         std::cmp::Ordering::Equal => {
                             self.get_right_hand_side().cmp(&other.get_right_hand_side())
@@ -147,6 +209,10 @@ pub enum PredicateType {
     NotEqual = 1,
     Equal = 2,
     UpperBound = 3,
+    /// `[x not in [a, b]]`; see [`Predicate`].
+    NotInInterval = 4,
+    /// `[x in [a, b]]`; see [`Predicate`].
+    InInterval = 5,
 }
 
 impl From<DomainEvent> for PredicateType {
@@ -173,6 +239,13 @@ impl PredicateType {
         matches!(self, PredicateType::NotEqual)
     }
 
+    pub fn is_interval(&self) -> bool {
+        matches!(
+            self,
+            PredicateType::NotInInterval | PredicateType::InInterval
+        )
+    }
+
     pub(crate) fn into_predicate(
         self,
         domain: DomainId,
@@ -195,6 +268,9 @@ impl PredicateType {
                         "Expected domain to be assigned when creating an `Equal` predicate"
                     )
             ),
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unreachable!("domain events do not correspond to interval predicates")
+            }
         }
     }
 }
@@ -206,6 +282,8 @@ impl From<Predicate> for PredicateType {
             UPPER_BOUND_CODE => Self::UpperBound,
             EQUAL_CODE => Self::Equal,
             NOT_EQUAL_CODE => Self::NotEqual,
+            NOT_IN_INTERVAL_CODE => Self::NotInInterval,
+            IN_INTERVAL_CODE => Self::InInterval,
             code => panic!("Unknown type code {code}"),
         }
     }
@@ -222,6 +300,8 @@ impl PredicateType {
             UPPER_BOUND_CODE => PredicateType::UpperBound,
             EQUAL_CODE => PredicateType::Equal,
             NOT_EQUAL_CODE => PredicateType::NotEqual,
+            NOT_IN_INTERVAL_CODE => PredicateType::NotInInterval,
+            IN_INTERVAL_CODE => PredicateType::InInterval,
             _ => panic!("Unknown code"),
         }
     }
@@ -238,6 +318,12 @@ impl Predicate {
         if domain_id != domain_id_other {
             // Domain Ids do not match
             return false;
+        }
+
+        // The meaning of the interval of an interval predicate is not known here, so we only
+        // detect that an interval predicate is mutually exclusive with its negation.
+        if self.is_interval_predicate() || other.is_interval_predicate() {
+            return self == !other;
         }
 
         match (self.get_predicate_type(), other.get_predicate_type()) {
@@ -257,6 +343,10 @@ impl Predicate {
             (PredicateType::NotEqual, PredicateType::Equal)
             | (PredicateType::Equal, PredicateType::NotEqual) => rhs == rhs_other,
             (PredicateType::Equal, PredicateType::Equal) => rhs != rhs_other,
+            (PredicateType::NotInInterval | PredicateType::InInterval, _)
+            | (_, PredicateType::NotInInterval | PredicateType::InInterval) => {
+                unreachable!("interval predicates are handled above")
+            }
         }
     }
     pub fn is_equality_predicate(&self) -> bool {
@@ -277,7 +367,7 @@ impl Predicate {
 
     /// Returns the [`DomainId`] of the [`Predicate`]
     pub fn get_domain(&self) -> DomainId {
-        DomainId::new(0b00111111_11111111_11111111_11111111 & self.id)
+        DomainId::new(DOMAIN_MASK & self.id)
     }
 
     pub fn get_right_hand_side(&self) -> i32 {
@@ -310,6 +400,16 @@ impl std::ops::Not for Predicate {
             PredicateType::UpperBound => predicate!(self.get_domain() > value),
             PredicateType::NotEqual => predicate!(self.get_domain() == value),
             PredicateType::Equal => predicate!(self.get_domain() != value),
+            PredicateType::NotInInterval => Predicate::new_interval(
+                self.get_domain(),
+                PredicateType::InInterval,
+                self.interval_id(),
+            ),
+            PredicateType::InInterval => Predicate::new_interval(
+                self.get_domain(),
+                PredicateType::NotInInterval,
+                self.interval_id(),
+            ),
         }
     }
 }
@@ -329,6 +429,10 @@ impl std::fmt::Display for Predicate {
                 PredicateType::UpperBound => write!(f, "[{domain_id} <= {rhs}]"),
                 PredicateType::NotEqual => write!(f, "[{domain_id} != {rhs}]"),
                 PredicateType::Equal => write!(f, "[{domain_id} == {rhs}]"),
+                // The interval itself is stored in the `Assignments`, so we only show its
+                // identifier.
+                PredicateType::NotInInterval => write!(f, "[{domain_id} not in I{rhs}]"),
+                PredicateType::InInterval => write!(f, "[{domain_id} in I{rhs}]"),
             }
         }
     }
@@ -353,6 +457,9 @@ impl AtomicConstraint for Predicate {
             PredicateType::UpperBound => pumpkin_checking::Comparison::LessEqual,
             PredicateType::NotEqual => pumpkin_checking::Comparison::NotEqual,
             PredicateType::Equal => pumpkin_checking::Comparison::Equal,
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                panic!("interval predicates should be expanded before they are checked")
+            }
         }
     }
 

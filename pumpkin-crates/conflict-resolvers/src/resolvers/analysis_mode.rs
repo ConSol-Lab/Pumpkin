@@ -265,6 +265,9 @@ impl AnalysisMode {
                     );
                     let value = predicate.get_right_hand_side();
                     match predicate.get_predicate_type() {
+                        PredicateType::NotInInterval | PredicateType::InInterval => {
+                            unimplemented!("interval predicates are not supported here yet")
+                        }
                         PredicateType::LowerBound => lower_bound = lower_bound.max(value),
                         PredicateType::UpperBound => upper_bound = upper_bound.min(value),
                         PredicateType::NotEqual => {

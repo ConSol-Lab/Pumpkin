@@ -637,6 +637,9 @@ impl Propagator for NogoodPropagator {
                     }));
             } else {
                 match predicate_to_be_explained.get_predicate_type() {
+                    PredicateType::NotInInterval | PredicateType::InInterval => {
+                        unimplemented!("interval predicates are not supported here yet")
+                    }
                     PredicateType::UpperBound => {
                         self.temp_nogood_reason
                             .extend(nogood.iter().filter_map(|predicate_id| {
@@ -1144,6 +1147,9 @@ impl NogoodPropagator {
                 }
                 let rhs = predicate.get_right_hand_side();
                 match predicate.get_predicate_type() {
+                    PredicateType::NotInInterval | PredicateType::InInterval => {
+                        unimplemented!("interval predicates are not supported here yet")
+                    }
                     PredicateType::LowerBound => gaps_lower_bound = gaps_lower_bound.max(rhs),
                     PredicateType::UpperBound => gaps_upper_bound = gaps_upper_bound.min(rhs),
                     PredicateType::NotEqual => nogood_exceptions.push(rhs),
@@ -1599,6 +1605,9 @@ impl DomainDescription {
         self.num_describing_domain += 1;
         self.last_describing_predicate_id = Some(predicate_id);
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::UpperBound => {
                 pumpkin_assert_simple!(self.upper_bound.is_none());
                 self.upper_bound = Some(predicate)

@@ -33,6 +33,9 @@ impl ProofAtomics {
             .expect("integer domain is unnamed");
         let value = predicate.get_right_hand_side();
         let comparison = match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unreachable!("interval predicates are not used when logging a proof")
+            }
             PredicateType::UpperBound => IntComparison::LessEqual,
             PredicateType::Equal => IntComparison::Equal,
             PredicateType::LowerBound => IntComparison::GreaterEqual,
@@ -67,6 +70,9 @@ impl ProofAtomics {
 
                 let value = predicate.get_right_hand_side();
                 match predicate.get_predicate_type() {
+                    PredicateType::NotInInterval | PredicateType::InInterval => {
+                        unreachable!("interval predicates are not used when logging a proof")
+                    }
                     PredicateType::LowerBound => reified_predicate,
                     PredicateType::UpperBound => !reified_predicate,
                     PredicateType::NotEqual => {

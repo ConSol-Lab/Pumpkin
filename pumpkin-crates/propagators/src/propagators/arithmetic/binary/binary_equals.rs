@@ -158,6 +158,9 @@ where
             (B, UpperBound) => predicate![self.b <= value],
             (B, NotEqual) => predicate![self.b != value],
             (B, Equal) => predicate![self.b == value],
+            (_, NotInInterval | InInterval) => {
+                unreachable!("the propagator only propagates predicates over single values")
+            }
         };
 
         context.post(
@@ -330,6 +333,9 @@ where
             (B, UpperBound) => predicate![self.a <= propagated.value()],
             (B, NotEqual) => predicate![self.a != propagated.value()],
             (B, Equal) => predicate![self.a == propagated.value()],
+            (_, NotInInterval | InInterval) => {
+                unreachable!("the propagator only propagates predicates over single values")
+            }
         };
 
         self.reason = explanation;

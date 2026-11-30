@@ -937,23 +937,27 @@ impl State {
         consequent: Option<Predicate>,
         inference_code: &InferenceCode,
     ) {
-        // Checkers do not know the meaning of interval literals, so every premise is rewritten
-        // into the predicates it implies over the interval variable (other predicates are kept as
-        // they are). A consequent over an interval literal does not correspond to a single
+        // Checkers do not know the meaning of interval literals and interval predicates, so every
+        // premise is rewritten into the predicates over single values which it implies (other
+        // predicates are kept as they are). Such a consequent does not correspond to a single
         // predicate after rewriting, so its negation is added to the premises instead and the
         // inference is checked as a conflict.
-        let mut premises: Vec<_> = premises
-            .into_iter()
-            .flat_map(|predicate| self.interval_literals.expand(predicate))
-            .collect();
+        let expand = |predicate: Predicate| {
+            self.interval_literals
+                .expand(predicate)
+                .into_iter()
+                .flat_map(|predicate| self.assignments.expand_interval_predicate(predicate))
+        };
+        let mut premises: Vec<_> = premises.into_iter().flat_map(expand).collect();
         let consequent = match consequent {
             Some(consequent)
-                if self
-                    .interval_literals
-                    .definition_of(consequent.get_domain())
-                    .is_some() =>
+                if consequent.is_interval_predicate()
+                    || self
+                        .interval_literals
+                        .definition_of(consequent.get_domain())
+                        .is_some() =>
             {
-                premises.extend(self.interval_literals.expand(!consequent));
+                premises.extend(expand(!consequent));
                 None
             }
             consequent => consequent,

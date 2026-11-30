@@ -275,6 +275,9 @@ impl IterativeMinimiser {
             .or_insert_with(|| IterativeDomain::new(domain, context));
 
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 pumpkin_assert_simple!(entry.lower_bound.is_none());
                 entry.lower_bound = Some(predicate);
@@ -317,6 +320,9 @@ impl IterativeMinimiser {
 
         let value = predicate.get_right_hand_side();
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 entry.root_domain.root_lower_bound = entry.root_domain.root_lower_bound.max(value)
             }
@@ -432,6 +438,9 @@ impl IterativeMinimiser {
         }
 
         match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 if predicate.get_right_hand_side() == upper_bound {
                     self.statistics.num_removed_by_creating_equality += 1;

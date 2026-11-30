@@ -189,6 +189,11 @@ impl IntervalLiterals {
         // The literal is a 0-1 variable, so we determine which value the predicate fixes it to.
         let rhs = predicate.get_right_hand_side();
         let literal_value = match predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unreachable!(
+                    "interval literals are 0-1 domains, over which there are no interval predicates"
+                )
+            }
             PredicateType::LowerBound => (rhs >= 1).then_some(true),
             PredicateType::UpperBound => (rhs <= 0).then_some(false),
             PredicateType::Equal => Some(rhs >= 1),

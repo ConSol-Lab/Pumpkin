@@ -511,6 +511,9 @@ impl ConflictAnalysisContext<'_> {
         let old_upper_bound = self.state.upper_bound(conflict_domain);
 
         match conflict.trigger_predicate.get_predicate_type() {
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unimplemented!("interval predicates are not supported here yet")
+            }
             PredicateType::LowerBound => {
                 // The last trail entry was a lower-bound propagation meaning that the empty domain
                 // was caused by the upper-bound

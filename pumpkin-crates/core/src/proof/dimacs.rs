@@ -38,6 +38,9 @@ impl<W: Write> DimacsProof<W> {
                 .expect("all variables are named in a DIMACS problem");
             let value = predicate.get_right_hand_side();
             let variable_prefix = match predicate.get_predicate_type() {
+                PredicateType::NotInInterval | PredicateType::InInterval => {
+                    unreachable!("interval predicates are not used when logging a proof")
+                }
                 PredicateType::LowerBound => {
                     pumpkin_assert_simple!(value == 1);
                     ""

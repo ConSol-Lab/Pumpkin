@@ -26,7 +26,7 @@ pub struct DomainId {
 
 impl DomainId {
     pub fn new(id: u32) -> Self {
-        pumpkin_assert_simple!(id >> 30 == 0, "The first two bits are used as flags");
+        pumpkin_assert_simple!(id >> 29 == 0, "The first three bits are used as flags");
         DomainId { id }
     }
 
