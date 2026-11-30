@@ -1441,8 +1441,9 @@ impl NogoodPropagator {
         //    - Criteria for low-lbd nogoods: LBD, and tie-break on size (lower LBD and size better)
         //  3. Remove the "worst" half of the nogoods, skipping nogoods which are currently
         //     propagating. This only removes the nogood IDs from their respective tier.
-        //  4. Finally, after all of the previous stages, remove deleted nogoods from the watchers,
-        //     and reclaim their space by compacting the nogood database.
+        //  4. Finally, after all of the previous stages, flush the watch lists, reclaim the space
+        //     of the deleted nogoods by compacting the nogood database, and watch the remaining
+        //     nogoods again.
         //
         // Note: in other works, instead of deleting nogoods, they get demoted to the previous tier.
         // The rational for our choice is that demoting many nogoods will likely trigger clean up
@@ -1528,8 +1529,10 @@ impl NogoodPropagator {
         }
 
         if removed_at_least_one_nogood {
-            self.remove_deleted_nogoods_from_watchers(context);
+            let watched_predicates = self.flush_watch_lists(context);
+            self.delete_nogoods_satisfied_at_root_level(context);
             self.compact_nogood_database(context.reason_store);
+            self.rewatch_nogoods(context, watched_predicates);
         }
     }
 
@@ -1542,7 +1545,9 @@ impl NogoodPropagator {
     /// since its explanation could still be required (e.g., for proof logging); it can be removed
     /// by a later compaction once it is not a reason anymore.
     ///
-    /// Assumes that the deleted nogoods have been removed from the watchers and the tiers.
+    /// Assumes that the watch lists have been flushed (see
+    /// [`NogoodPropagator::flush_watch_lists`]); the watchers should be added back afterwards
+    /// using [`NogoodPropagator::rewatch_nogoods`].
     fn compact_nogood_database(&mut self, reason_store: &mut ReasonStore) {
         let propagator_id = self.handle.propagator_id();
 
@@ -1584,20 +1589,20 @@ impl NogoodPropagator {
                 .into_bits();
         });
 
-        // We update the watchers to use the new ids.
-        for watcher in self.watch_lists.iter_mut().flatten() {
-            watcher.nogood_id = compacted_id(watcher.nogood_id);
-        }
-
-        // We update the nogood ids in the tier to point to the correct nogood.
-        for nogood_id in self
-            .learned_nogood_ids
-            .low_lbd
-            .iter_mut()
-            .chain(self.learned_nogood_ids.mid_lbd.iter_mut())
-            .chain(self.learned_nogood_ids.high_lbd.iter_mut())
-        {
-            *nogood_id = compacted_id(*nogood_id);
+        // We remove the deleted nogoods from the tiers (which can be nogoods which were satisfied
+        // at the root level), and update the remaining nogood ids to point to the correct nogood.
+        for tier in [
+            &mut self.learned_nogood_ids.low_lbd,
+            &mut self.learned_nogood_ids.mid_lbd,
+            &mut self.learned_nogood_ids.high_lbd,
+        ] {
+            tier.retain_mut(|nogood_id| {
+                if self.nogood_info[self.nogood_predicates.get_nogood_index(nogood_id)].is_deleted {
+                    return false;
+                }
+                *nogood_id = compacted_id(*nogood_id);
+                true
+            });
         }
 
         // A bumped nogood could have been deleted; it then does not need to be unblocked anymore.
@@ -1621,144 +1626,117 @@ impl NogoodPropagator {
             .retain_keys(|nogood_index| compacted_ids[nogood_index].is_some());
     }
 
-    fn has_a_watched_predicate_falsified_at_root_level(
-        nogood: &[PredicateId],
+    /// Returns true if the predicate with `predicate_id` is falsified at the root level.
+    fn is_falsified_at_root_level(
+        predicate_id: PredicateId,
         assignments: &Assignments,
         notification_engine: &NotificationEngine,
     ) -> bool {
-        let watcher1 = notification_engine.get_predicate(nogood[0]);
-        let watcher2 = notification_engine.get_predicate(nogood[1]);
-        assignments.is_predicate_falsified(watcher1)
+        let predicate = notification_engine.get_predicate(predicate_id);
+        assignments.is_predicate_falsified(predicate)
             && assignments
-                .get_checkpoint_for_predicate(&!watcher1)
+                .get_checkpoint_for_predicate(&!predicate)
                 .expect("Falsified predicates must have a decision level.")
                 == 0
-            || assignments.is_predicate_falsified(watcher2)
-                && assignments
-                    .get_checkpoint_for_predicate(&!watcher2)
-                    .expect("Falsified predicates must have a decision level.")
-                    == 0
     }
 
-    /// Remove deleted nogoods from watchers.
+    /// Removes all watchers from the watch lists, and returns the predicates which were watched.
     ///
-    /// As an additional step, it attempts to determine whether certain nogoods are satisfied at
-    /// the root level meaning that they can be ignored. Note that not all such cases are detected
-    /// by this function.
+    /// On the way, the nogoods with a cached predicate which is falsified at the root level are
+    /// marked as deleted, since they are satisfied at the root level.
     ///
-    /// Note: the function is implemented as going through all watchers. If we only store few
-    /// learned nogoods, but have many permanent nogoods, then this function will be called often
-    /// and may be a bottleneck.
-    ///
-    /// If all of the watchers of a predicate are removed, then the predicate is unregistered (see
-    /// [`PropagationContext::unregister_predicate`]), mirroring
-    /// [`NogoodPropagator::remove_watcher`].
-    fn remove_deleted_nogoods_from_watchers(&mut self, context: &mut PropagationContext) {
-        // The idea is to go through the watchers and remove watchers that contain deleted nogoods.
-        //
-        // On the way, if we detect that a nogood is trivially falsified at the root level, or if
-        // its cached predicate is falsified at the root, then it is also deleted and removed from
-        // the watchers.
+    /// The watchers are added back by [`NogoodPropagator::rewatch_nogoods`] once the nogood
+    /// database has been compacted; this avoids updating the [`NogoodId`] of every watcher
+    /// (similar to the garbage collection of kissat).
+    fn flush_watch_lists(&mut self, context: &mut PropagationContext) -> Vec<PredicateId> {
+        let mut watched_predicates = Vec::new();
 
-        // While going through the watchers, we maintain a flag that signals if the process below
-        // will require another pass. This can happen when the cached predicate is falsified
-        // at the root level.
-        //
-        // Recall that each nogood has two watchers; if we encounter a watcher where the cached
-        // predicate is falsified at the root, we mark it as deleted. However, we could have
-        // encountered the other watcher (with a different cached predicate) attached to
-        // this nogood prior to encountering this watcher with a falsified predicate; to
-        // ensure that we delete the other watcher as well, we require another pass.
-        //
-        // We expect this situation to occur infrequently.
-        let mut another_pass_needed = false;
+        for index in 0..self.watch_lists.len() {
+            let predicate_id = PredicateId::create_from_index(index);
+            if self.watch_lists[predicate_id].is_empty() {
+                continue;
+            }
+            watched_predicates.push(predicate_id);
 
-        // We also track if we have deleted a trivial nogood, because afterwards we need to also
-        // delete this nogood from its correpsonding tier.
-        //
-        // As above, we expect to rarely happen, so most of the time, this flag will stay false.
-        let mut trivial_nogood_deleted = false;
-
-        // We now go over all of the watchers
-        for i in 0..self.watch_lists.len() {
-            let index = PredicateId::create_from_index(i);
-            let was_watched = !self.watch_lists[index].is_empty();
-            let assignments = &*context.assignments;
-            let notification_engine = &mut *context.notification_engine;
-            self.watch_lists[index].retain(|watcher| {
-                let info_index = self.nogood_predicates.get_nogood_index(&watcher.nogood_id);
-                // If the nogood has been deleted, do not keep this watcher
-                if self.nogood_info[info_index].is_deleted {
-                    false
-                } else if NogoodPropagator::has_a_watched_predicate_falsified_at_root_level(
-                    self.nogood_predicates.get_nogood(watcher.nogood_id),
-                    assignments,
-                    notification_engine,
+            for watcher in self.watch_lists[predicate_id].drain(..) {
+                if NogoodPropagator::is_falsified_at_root_level(
+                    watcher.cached_predicate,
+                    context.assignments,
+                    context.notification_engine,
                 ) {
-                    // If the nogood is falsified at the root level, mark the nogood
-                    // for deletion, and do not keep this watcher.
-                    self.nogood_info[info_index].is_deleted = true;
-                    trivial_nogood_deleted = true;
-                    false
-                }
-                // We check whether the cached predicate is falsified at the root level
-                else if notification_engine
-                    .is_predicate_id_falsified(watcher.cached_predicate, assignments)
-                    && assignments
-                        .get_checkpoint_for_predicate(
-                            &!notification_engine.get_predicate(watcher.cached_predicate),
-                        )
-                        .expect("Falsified predicates must have a decision level.")
-                        == 0
-                {
-                    // Mark that a nogood has been deleted due to the cached predicate.
-                    another_pass_needed = true;
-                    trivial_nogood_deleted = true;
-                    self.nogood_info[info_index].is_deleted = true;
-                    false
-                } else {
-                    true
-                }
-            });
-
-            if was_watched && self.watch_lists[index].is_empty() {
-                context.unregister_predicate(index);
-            }
-        }
-
-        // If another pass is needed, then we go over all of the watch lists and ensure that the
-        // watchers which have been deleted in the previous step are also removed.
-        if another_pass_needed {
-            for i in 0..self.watch_lists.len() {
-                let index = PredicateId::create_from_index(i);
-                let was_watched = !self.watch_lists[index].is_empty();
-                self.watch_lists[index].retain(|watcher| {
-                    let info_index = self.nogood_predicates.get_nogood_index(&watcher.nogood_id);
-                    // If the nogood has been deleted, do not keep this watcher
-                    !self.nogood_info[info_index].is_deleted
-                });
-
-                if was_watched && self.watch_lists[index].is_empty() {
-                    context.unregister_predicate(index);
+                    let nogood_index = self.nogood_predicates.get_nogood_index(&watcher.nogood_id);
+                    self.nogood_info[nogood_index].is_deleted = true;
                 }
             }
         }
 
-        // We have deleted a trivial nogood; we need to ensure that it is also removed from the
-        // structures to ensure that it does not clutter up the tier.
-        if trivial_nogood_deleted {
-            self.learned_nogood_ids.high_lbd.retain(|nogood_id| {
-                !self.nogood_info[self.nogood_predicates.get_nogood_index(nogood_id)].is_deleted
-            });
+        watched_predicates
+    }
 
-            self.learned_nogood_ids.mid_lbd.retain(|nogood_id| {
-                !self.nogood_info[self.nogood_predicates.get_nogood_index(nogood_id)].is_deleted
-            });
+    /// Marks the nogoods which have a watched predicate which is falsified at the root level as
+    /// deleted, since they are satisfied at the root level.
+    ///
+    /// Note that not all nogoods which are satisfied at the root level are detected.
+    fn delete_nogoods_satisfied_at_root_level(&mut self, context: &mut PropagationContext) {
+        for nogood_id in self.nogood_predicates.nogoods_ids() {
+            let nogood_info =
+                &mut self.nogood_info[self.nogood_predicates.get_nogood_index(&nogood_id)];
+            if nogood_info.is_deleted {
+                continue;
+            }
 
-            self.learned_nogood_ids.low_lbd.retain(|nogood_id| {
-                !self.nogood_info[self.nogood_predicates.get_nogood_index(nogood_id)].is_deleted
+            let nogood = self.nogood_predicates.get_nogood(nogood_id);
+            if nogood[..2].iter().any(|&predicate_id| {
+                NogoodPropagator::is_falsified_at_root_level(
+                    predicate_id,
+                    context.assignments,
+                    context.notification_engine,
+                )
+            }) {
+                nogood_info.is_deleted = true;
+            }
+        }
+    }
+
+    /// Adds the watchers of the nogoods which are not deleted, which are the first two predicates
+    /// of each nogood; the cached predicate of each watcher is the other watched predicate.
+    ///
+    /// The nogoods are watched in the order in which they are stored in the arena (similar to
+    /// `rewatch_clauses` in kissat), so the watchers in each watch list are sorted by their
+    /// [`NogoodId`]; this improves the memory locality when going through a watch list.
+    ///
+    /// Assumes that the watch lists have been flushed by [`NogoodPropagator::flush_watch_lists`],
+    /// which returned `watched_predicates`. The predicates which are not watched anymore are
+    /// unregistered (see [`PropagationContext::unregister_predicate`]).
+    fn rewatch_nogoods(
+        &mut self,
+        context: &mut PropagationContext,
+        watched_predicates: Vec<PredicateId>,
+    ) {
+        for nogood_id in self.nogood_predicates.nogoods_ids() {
+            if self.nogood_info[self.nogood_predicates.get_nogood_index(&nogood_id)].is_deleted {
+                continue;
+            }
+
+            let nogood = self.nogood_predicates.get_nogood(nogood_id);
+            self.watch_lists[nogood[0]].push(Watcher {
+                nogood_id,
+                cached_predicate: nogood[1],
+            });
+            self.watch_lists[nogood[1]].push(Watcher {
+                nogood_id,
+                cached_predicate: nogood[0],
             });
         }
+
+        for predicate_id in watched_predicates {
+            if self.watch_lists[predicate_id].is_empty() {
+                context.unregister_predicate(predicate_id);
+            }
+        }
+
+        pumpkin_assert_moderate!(self.debug_is_properly_watched());
+        pumpkin_assert_moderate!(self.debug_is_properly_registered(context));
     }
 
     // Attempts to remove the worst half of the provided `nogood_ids` and returns true if at least
