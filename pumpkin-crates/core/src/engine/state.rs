@@ -851,10 +851,10 @@ impl State {
     }
 
     /// Moves the definitions in the definitions queue of the interval definition propagator which
-    /// have an unassigned literal to the regular propagation queue.
+    /// require propagation to the regular propagation queue.
     ///
     /// Returns true if the propagator was enqueued.
-    fn enqueue_interval_definitions_with_unassigned_literal(&mut self) -> bool {
+    fn enqueue_interval_definitions_requiring_propagation(&mut self) -> bool {
         let Some(handle) = self.interval_literals.handle() else {
             return false;
         };
@@ -863,9 +863,10 @@ impl State {
             .propagators
             .get_propagator_mut(handle)
             .expect("the handle refers to the interval definition propagator");
-        if !propagator
-            .move_unassigned_definitions_to_pending(&self.assignments, &self.interval_literals)
-        {
+        if !propagator.move_definitions_requiring_propagation_to_pending(
+            &self.assignments,
+            &self.interval_literals,
+        ) {
             return false;
         }
 
@@ -901,14 +902,14 @@ impl State {
 
         // Keep propagating until there are unprocessed propagators, or a conflict is detected.
         //
-        // At a fixed point, interval definitions which could have missed a propagation and of
-        // which the literal is unassigned are propagated again.
+        // At a fixed point, interval definitions which could have missed a propagation are
+        // propagated again if they require propagation.
         loop {
             while let Some(propagator_id) = self.propagator_queue.pop() {
                 self.propagate_by_id(propagator_id)?;
             }
 
-            if !self.enqueue_interval_definitions_with_unassigned_literal() {
+            if !self.enqueue_interval_definitions_requiring_propagation() {
                 break;
             }
         }

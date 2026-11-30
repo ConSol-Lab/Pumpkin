@@ -10,8 +10,13 @@
 //! the value of the literal, without any event notifying the propagator. To deal with this, the
 //! propagator keeps a separate definitions queue, containing newly created definitions and
 //! definitions of which the assignment of the literal was undone. At every fixed point, the
-//! definitions in this queue which have an unassigned literal are moved to the regular
-//! propagation queue (see [`State::propagate_to_fixed_point`]).
+//! definitions in this queue which require propagation are moved to the regular propagation queue
+//! (see [`State::propagate_to_fixed_point`]).
+//!
+//! In general, a definition is only enqueued if propagating it would change the domains (see
+//! `requires_propagation`). For example, assigning the literal of a definition (which can be done
+//! by the propagator itself) leads to an event on the literal, but nothing needs to be propagated
+//! if the domain of `x` already reflects the value of the literal.
 //!
 //! Once the literal of a definition is assigned and the definition has been propagated, events on
 //! `x` cannot lead to further propagations of the definition; hence, these events are ignored
@@ -282,11 +287,11 @@ impl IntervalDefinitionPropagator {
         }
     }
 
-    /// Empties the definitions queue, moving the definitions which have an unassigned literal to
-    /// the pending definitions.
+    /// Empties the definitions queue, moving the definitions which require propagation to the
+    /// pending definitions.
     ///
     /// Returns true if any definition was moved, in which case the propagator should be enqueued.
-    pub(crate) fn move_unassigned_definitions_to_pending(
+    pub(crate) fn move_definitions_requiring_propagation_to_pending(
         &mut self,
         assignments: &Assignments,
         interval_literals: &IntervalLiterals,
@@ -300,8 +305,7 @@ impl IntervalDefinitionPropagator {
         while let Some(index) = self.definitions_queue.pop() {
             let _ = self.is_in_definitions_queue.remove(index);
 
-            let literal = interval_literals.definition(index).literal;
-            if !assignments.is_domain_assigned(&literal.get_integer_variable()) {
+            if requires_propagation(assignments, interval_literals.definition(index)) {
                 self.add_to_pending(index);
                 moved_any = true;
             }
@@ -328,36 +332,17 @@ impl Propagator for IntervalDefinitionPropagator {
     ) -> EnqueueDecision {
         let (index, is_domain_event) = decode_local_id(local_id);
 
-        if is_domain_event {
-            let IntervalDefinition {
-                domain,
-                lower_bound,
-                upper_bound,
-                literal,
-            } = context.interval_literals.definition(index);
+        let definition = context.interval_literals.definition(index);
 
-            // If the literal is assigned, then the definition has been (or will be, due to the
-            // event on the literal) propagated; afterwards, the events on the interval variable
-            // cannot lead to further propagations.
-            if context.evaluate_literal(literal).is_some() {
-                return EnqueueDecision::Skip;
-            }
+        // If the literal is assigned, then the definition has been (or will be, due to the event
+        // on the literal) propagated; afterwards, the events on the interval variable cannot lead
+        // to further propagations.
+        if is_domain_event && context.evaluate_literal(definition.literal).is_some() {
+            return EnqueueDecision::Skip;
+        }
 
-            // Otherwise, the definition only propagates if the domain implies the value of the
-            // literal; these are the cases in which `propagate_definition` assigns an unassigned
-            // literal.
-            let domain_lower_bound = context.lower_bound(&domain);
-            let domain_upper_bound = context.upper_bound(&domain);
-            let domain_implies_literal = (lower_bound <= domain_lower_bound
-                && domain_upper_bound <= upper_bound)
-                || domain_upper_bound < lower_bound
-                || domain_lower_bound > upper_bound
-                || !context
-                    .assignments
-                    .contains_any_in_range(domain, lower_bound, upper_bound);
-            if !domain_implies_literal {
-                return EnqueueDecision::Skip;
-            }
+        if !requires_propagation(context.assignments, definition) {
+            return EnqueueDecision::Skip;
         }
 
         self.add_to_pending(index);
@@ -403,6 +388,34 @@ impl Propagator for IntervalDefinitionPropagator {
 }
 
 /// Propagates `literal <-> [domain in [lower_bound, upper_bound]]`.
+/// Returns whether [`propagate_definition`] changes the domains for the provided definition.
+///
+/// This is the case if the literal is assigned but the domain of the interval variable does not
+/// reflect its value yet, or if the literal is unassigned but its value is implied by the domain
+/// of the interval variable.
+fn requires_propagation(assignments: &Assignments, definition: IntervalDefinition) -> bool {
+    let IntervalDefinition {
+        domain,
+        lower_bound,
+        upper_bound,
+        literal,
+    } = definition;
+
+    let domain_within_interval = || {
+        lower_bound <= assignments.get_lower_bound(domain)
+            && assignments.get_upper_bound(domain) <= upper_bound
+    };
+    // Note that this only considers the values within the bounds of the domain.
+    let any_value_in_interval =
+        || assignments.contains_any_in_range(domain, lower_bound, upper_bound);
+
+    match assignments.evaluate_predicate(literal.get_true_predicate()) {
+        Some(true) => !domain_within_interval(),
+        Some(false) => any_value_in_interval(),
+        None => domain_within_interval() || !any_value_in_interval(),
+    }
+}
+
 fn propagate_definition(
     context: &mut PropagationContext,
     definition: IntervalDefinition,
@@ -621,22 +634,34 @@ mod tests {
 
         state.new_checkpoint();
         let _ = state.post(literal.get_false_predicate()).unwrap();
-        state.propagate_to_fixed_point().unwrap();
-
         let handle = state.interval_literals.handle().unwrap();
+        let event = OpaqueDomainEvent::from(DomainEvent::Removal);
+
+        // The literal is assigned but its value is not reflected in the domain of `x` yet, so the
+        // event on the literal is not skipped.
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        assert_eq!(
+            propagator.notify(context, LocalId::from(1), event),
+            EnqueueDecision::Enqueue
+        );
+
+        // Once the definition has been propagated, both the events on the literal and on `x` are
+        // skipped.
+        state.propagate_to_fixed_point().unwrap();
         let propagator = state.propagators.get_propagator_mut(handle).unwrap();
         let mut context = NotificationContext::new(
             &mut state.trailed_values,
             &state.assignments,
             &state.interval_literals,
         );
-        let event = OpaqueDomainEvent::from(DomainEvent::Removal);
-
-        // An event on the literal is never skipped, but an event on `x` is skipped since the
-        // literal is assigned.
         assert_eq!(
             propagator.notify(context.reborrow(), LocalId::from(1), event),
-            EnqueueDecision::Enqueue
+            EnqueueDecision::Skip
         );
         assert_eq!(
             propagator.notify(context.reborrow(), LocalId::from(0), event),
