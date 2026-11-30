@@ -413,7 +413,7 @@ fn propagate_definition(
             } else if domain_lower_bound > upper_bound {
                 let reason = PropositionalConjunction::from(predicate!(domain >= upper_bound + 1));
                 context.post(literal_false, (reason, inference_code))?;
-            } else if (lower_bound..=upper_bound).all(|value| !context.contains(&domain, value)) {
+            } else if !context.contains_any_in_range(&domain, lower_bound, upper_bound) {
                 // The interval lies strictly within the bounds, so every value is a hole.
                 let reason = (lower_bound..=upper_bound)
                     .map(|value| predicate!(domain != value))
