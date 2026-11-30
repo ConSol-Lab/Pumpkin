@@ -12,6 +12,12 @@
 //! definitions of which the assignment of the literal was undone. At every fixed point, the
 //! definitions in this queue which have an unassigned literal are moved to the regular
 //! propagation queue (see [`State::propagate_to_fixed_point`]).
+//!
+//! Once the literal of a definition is assigned and the definition has been propagated, events on
+//! `x` cannot lead to further propagations of the definition; hence, these events are ignored
+//! (see [`IntervalDefinitionPropagator::notify`]). To distinguish the events on `x` from those on
+//! the literal, the definition with index `i` registers the [`LocalId`] `2 * i` for `x` and
+//! `2 * i + 1` for its literal.
 
 use bit_set::BitSet;
 
@@ -124,20 +130,20 @@ impl IntervalLiterals {
         let literal = Literal::new(literal_domain);
 
         let index = self.definitions.len();
-        let propagator_var = PropagatorVarId {
+        let domain_var = PropagatorVarId {
             propagator: handle.propagator_id(),
-            variable: LocalId::from(index as u32),
+            variable: domain_local_id(index),
         };
-        notification_engine.register(domain, DomainEvents::ANY_INT.events(), propagator_var);
-        notification_engine.register(
-            literal_domain,
-            DomainEvents::ASSIGN.events(),
-            propagator_var,
-        );
+        let literal_var = PropagatorVarId {
+            propagator: handle.propagator_id(),
+            variable: literal_local_id(index),
+        };
+        notification_engine.register(domain, DomainEvents::ANY_INT.events(), domain_var);
+        notification_engine.register(literal_domain, DomainEvents::ASSIGN.events(), literal_var);
         notification_engine.watch_all_backtrack(
             literal_domain,
             DomainEvents::ASSIGN.events(),
-            propagator_var,
+            literal_var,
         );
 
         self.definitions.push(IntervalDefinition {
@@ -200,6 +206,25 @@ impl IntervalLiterals {
     ) {
         self.handle = Some(handle);
     }
+}
+
+/// The [`LocalId`] with which the definition with the provided index registers the events on its
+/// interval variable.
+fn domain_local_id(index: usize) -> LocalId {
+    LocalId::from(2 * index as u32)
+}
+
+/// The [`LocalId`] with which the definition with the provided index registers the events on its
+/// literal.
+fn literal_local_id(index: usize) -> LocalId {
+    LocalId::from(2 * index as u32 + 1)
+}
+
+/// Returns the index of the definition and whether the [`LocalId`] belongs to the interval
+/// variable (rather than the literal) of the definition.
+fn decode_local_id(local_id: LocalId) -> (usize, bool) {
+    let id = local_id.unpack() as usize;
+    (id / 2, id % 2 == 0)
 }
 
 /// Constructor for the [`IntervalDefinitionPropagator`].
@@ -297,16 +322,55 @@ impl Propagator for IntervalDefinitionPropagator {
 
     fn notify(
         &mut self,
-        _: NotificationContext,
+        context: NotificationContext,
         local_id: LocalId,
         _: OpaqueDomainEvent,
     ) -> EnqueueDecision {
-        self.add_to_pending(local_id.unpack() as usize);
+        let (index, is_domain_event) = decode_local_id(local_id);
+
+        if is_domain_event {
+            let IntervalDefinition {
+                domain,
+                lower_bound,
+                upper_bound,
+                literal,
+            } = context.interval_literals.definition(index);
+
+            // If the literal is assigned, then the definition has been (or will be, due to the
+            // event on the literal) propagated; afterwards, the events on the interval variable
+            // cannot lead to further propagations.
+            if context.evaluate_literal(literal).is_some() {
+                return EnqueueDecision::Skip;
+            }
+
+            // Otherwise, the definition only propagates if the domain implies the value of the
+            // literal; these are the cases in which `propagate_definition` assigns an unassigned
+            // literal.
+            let domain_lower_bound = context.lower_bound(&domain);
+            let domain_upper_bound = context.upper_bound(&domain);
+            let domain_implies_literal = (lower_bound <= domain_lower_bound
+                && domain_upper_bound <= upper_bound)
+                || domain_upper_bound < lower_bound
+                || domain_lower_bound > upper_bound
+                || !context
+                    .assignments
+                    .contains_any_in_range(domain, lower_bound, upper_bound);
+            if !domain_implies_literal {
+                return EnqueueDecision::Skip;
+            }
+        }
+
+        self.add_to_pending(index);
         EnqueueDecision::Enqueue
     }
 
     fn notify_backtrack(&mut self, _: Domains, local_id: LocalId, _: OpaqueDomainEvent) {
-        self.add_to_definitions_queue(local_id.unpack() as usize);
+        let (index, is_domain_event) = decode_local_id(local_id);
+        pumpkin_assert_simple!(
+            !is_domain_event,
+            "only the literal is watched for backtrack events"
+        );
+        self.add_to_definitions_queue(index);
     }
 
     fn synchronise(&mut self, _: NotificationContext<'_>) {
@@ -428,8 +492,8 @@ fn propagate_definition(
 
 #[cfg(test)]
 mod tests {
-    use crate::predicate;
-    use crate::propagation::ReadDomains;
+    use super::*;
+    use crate::propagation::DomainEvent;
     use crate::state::State;
 
     #[test]
@@ -545,5 +609,95 @@ mod tests {
         let _ = state.restore_to(0);
         state.propagate_to_fixed_point().unwrap();
         assert_eq!(state.get_literal_value(literal), None);
+    }
+
+    #[test]
+    fn domain_events_are_skipped_when_they_cannot_propagate() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let literal = state.get_propagation_context().interval_literal(x, 3, 6);
+        state.propagate_to_fixed_point().unwrap();
+
+        state.new_checkpoint();
+        let _ = state.post(literal.get_false_predicate()).unwrap();
+        state.propagate_to_fixed_point().unwrap();
+
+        let handle = state.interval_literals.handle().unwrap();
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let mut context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        let event = OpaqueDomainEvent::from(DomainEvent::Removal);
+
+        // An event on the literal is never skipped, but an event on `x` is skipped since the
+        // literal is assigned.
+        assert_eq!(
+            propagator.notify(context.reborrow(), LocalId::from(1), event),
+            EnqueueDecision::Enqueue
+        );
+        assert_eq!(
+            propagator.notify(context.reborrow(), LocalId::from(0), event),
+            EnqueueDecision::Skip
+        );
+
+        // Once the literal is unassigned, events on `x` are only skipped if the domain of `x` does
+        // not imply the literal.
+        let _ = state.restore_to(0);
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        assert_eq!(
+            propagator.notify(context, LocalId::from(0), event),
+            EnqueueDecision::Skip
+        );
+    }
+
+    #[test]
+    fn domain_events_are_not_skipped_when_domain_implies_unassigned_literal() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let _ = state.get_propagation_context().interval_literal(x, 3, 6);
+        state.propagate_to_fixed_point().unwrap();
+        let handle = state.interval_literals.handle().unwrap();
+        let event = OpaqueDomainEvent::from(DomainEvent::Removal);
+
+        // The domain lies within the interval, so the literal is implied to be true.
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 3)).unwrap();
+        let _ = state.post(predicate!(x <= 6)).unwrap();
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        assert_eq!(
+            propagator.notify(context, LocalId::from(0), event),
+            EnqueueDecision::Enqueue
+        );
+
+        // All values of the interval are holes, so the literal is implied to be false.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        for value in 3..=6 {
+            let _ = state.post(predicate!(x != value)).unwrap();
+        }
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        assert_eq!(
+            propagator.notify(context, LocalId::from(0), event),
+            EnqueueDecision::Enqueue
+        );
     }
 }

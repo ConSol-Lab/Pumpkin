@@ -23,6 +23,7 @@ use crate::propagation::NotificationContext;
 use crate::propagation::PropagatorId;
 use crate::propagation::PropagatorVarId;
 use crate::propagation::store::PropagatorStore;
+use crate::propagators::interval_literals::IntervalLiterals;
 use crate::pumpkin_assert_extreme;
 use crate::pumpkin_assert_simple;
 use crate::variables::DomainId;
@@ -309,6 +310,7 @@ impl NotificationEngine {
         trailed_values: &mut TrailedValues,
         propagators: &mut PropagatorStore,
         propagator_queue: &mut PropagatorQueue,
+        interval_literals: &IntervalLiterals,
     ) {
         // We first take the events because otherwise we get mutability issues when calling methods
         // on self
@@ -334,6 +336,7 @@ impl NotificationEngine {
                     propagator_queue,
                     assignments,
                     trailed_values,
+                    interval_literals,
                 );
             }
         }
@@ -346,6 +349,7 @@ impl NotificationEngine {
             propagator_queue,
             trailed_values,
             assignments,
+            interval_literals,
         );
 
         self.last_notified_trail_index = assignments.num_trail_entries();
@@ -389,13 +393,15 @@ impl NotificationEngine {
         propagator_queue: &mut PropagatorQueue,
         trailed_values: &mut TrailedValues,
         assignments: &Assignments,
+        interval_literals: &IntervalLiterals,
     ) {
         for predicate_id in self.predicate_notifier.drain_satisfied_predicates() {
             if let Some(watch_list) = self.watch_list_predicate_id.get(predicate_id) {
                 let propagators_to_notify = watch_list.iter().copied();
 
                 for propagator_id in propagators_to_notify {
-                    let mut context = NotificationContext::new(trailed_values, assignments);
+                    let mut context =
+                        NotificationContext::new(trailed_values, assignments, interval_literals);
 
                     let propagator = &mut propagators[propagator_id];
                     let enqueue_decision =
@@ -418,8 +424,9 @@ impl NotificationEngine {
         propagator_queue: &mut PropagatorQueue,
         assignments: &Assignments,
         trailed_values: &mut TrailedValues,
+        interval_literals: &IntervalLiterals,
     ) {
-        let context = NotificationContext::new(trailed_values, assignments);
+        let context = NotificationContext::new(trailed_values, assignments, interval_literals);
 
         let enqueue_decision = propagators[propagator_id].notify(context, local_id, event.into());
 
@@ -460,6 +467,7 @@ impl NotificationEngine {
         trailed_values: &mut TrailedValues,
         propagators: &mut PropagatorStore,
         propagator_queue: &mut PropagatorQueue,
+        interval_literals: &IntervalLiterals,
     ) {
         // Collect so that we can pass the assignments to the methods within the loop
         for (event, domain) in self.events.drain().collect::<Vec<_>>() {
@@ -484,6 +492,7 @@ impl NotificationEngine {
                     propagator_queue,
                     assignments,
                     trailed_values,
+                    interval_literals,
                 );
             }
         }
@@ -493,6 +502,7 @@ impl NotificationEngine {
             propagator_queue,
             trailed_values,
             assignments,
+            interval_literals,
         );
 
         self.last_notified_trail_index = assignments.num_trail_entries();

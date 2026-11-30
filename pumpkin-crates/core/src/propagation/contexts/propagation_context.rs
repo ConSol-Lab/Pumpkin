@@ -42,13 +42,19 @@ use crate::variables::IntegerVariable;
 pub struct NotificationContext<'a> {
     pub(crate) trailed_values: &'a mut TrailedValues,
     pub(crate) assignments: &'a Assignments,
+    pub(crate) interval_literals: &'a IntervalLiterals,
 }
 
 impl<'a> NotificationContext<'a> {
-    pub(crate) fn new(trailed_values: &'a mut TrailedValues, assignments: &'a Assignments) -> Self {
+    pub(crate) fn new(
+        trailed_values: &'a mut TrailedValues,
+        assignments: &'a Assignments,
+        interval_literals: &'a IntervalLiterals,
+    ) -> Self {
         Self {
             trailed_values,
             assignments,
+            interval_literals,
         }
     }
 
@@ -61,6 +67,7 @@ impl<'a> NotificationContext<'a> {
         NotificationContext {
             trailed_values: self.trailed_values,
             assignments: self.assignments,
+            interval_literals: self.interval_literals,
         }
     }
 }

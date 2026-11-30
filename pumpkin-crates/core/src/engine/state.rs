@@ -679,7 +679,11 @@ impl State {
         //      + allow incremental synchronisation
         //      + only call the subset of propagators that were notified since last backtrack
         for propagator in self.propagators.iter_propagators_mut() {
-            let mut context = NotificationContext::new(&mut self.trailed_values, &self.assignments);
+            let mut context = NotificationContext::new(
+                &mut self.trailed_values,
+                &self.assignments,
+                &self.interval_literals,
+            );
 
             propagator.synchronise(context.reborrow());
         }
@@ -752,6 +756,7 @@ impl State {
                         &mut self.trailed_values,
                         &mut self.propagators,
                         &mut self.propagator_queue,
+                        &self.interval_literals,
                     );
                 pumpkin_assert_extreme!(
                     DebugHelper::debug_check_propagations(
@@ -891,6 +896,7 @@ impl State {
                 &mut self.trailed_values,
                 &mut self.propagators,
                 &mut self.propagator_queue,
+                &self.interval_literals,
             );
 
         // Keep propagating until there are unprocessed propagators, or a conflict is detected.

@@ -139,6 +139,7 @@ impl TestSolver {
                 &mut self.state.trailed_values,
                 &mut self.state.propagators,
                 &mut propagator_queue,
+                &self.state.interval_literals,
             );
         if propagator_queue.is_propagator_enqueued(propagator) {
             EnqueueDecision::Enqueue
@@ -168,6 +169,7 @@ impl TestSolver {
                 &mut self.state.trailed_values,
                 &mut self.state.propagators,
                 &mut propagator_queue,
+                &self.state.interval_literals,
             );
         if propagator_queue.is_propagator_enqueued(propagator) {
             EnqueueDecision::Enqueue
@@ -197,6 +199,7 @@ impl TestSolver {
                 &mut self.state.trailed_values,
                 &mut self.state.propagators,
                 &mut propagator_queue,
+                &self.state.interval_literals,
             );
         if propagator_queue.is_propagator_enqueued(propagator) {
             EnqueueDecision::Enqueue
@@ -288,6 +291,7 @@ impl TestSolver {
                 &mut self.state.trailed_values,
                 &mut self.state.propagators,
                 &mut PropagatorQueue::new(4),
+                &self.state.interval_literals,
             );
     }
 
@@ -359,8 +363,11 @@ impl TestSolver {
         self.state.trailed_values.synchronise(level);
 
         for propagator in self.state.propagators.iter_propagators_mut() {
-            let mut context =
-                NotificationContext::new(&mut self.state.trailed_values, &self.state.assignments);
+            let mut context = NotificationContext::new(
+                &mut self.state.trailed_values,
+                &self.state.assignments,
+                &self.state.interval_literals,
+            );
 
             propagator.synchronise(context.reborrow());
         }
