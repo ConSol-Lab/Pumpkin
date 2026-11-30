@@ -62,7 +62,6 @@ pub struct EmptyDomain;
 impl Assignments {
     /// Returns the interval predicate `[domain not in [lower_bound, upper_bound]]`; its negation
     /// is `[domain in [lower_bound, upper_bound]]`.
-    #[allow(unused, reason = "Will be used to propagate interval predicates")]
     pub(crate) fn not_in_interval_predicate(
         &mut self,
         domain: DomainId,
@@ -220,6 +219,7 @@ impl Assignments {
             old_upper_bound: upper_bound,
             reason: None,
             range_end: None,
+            interval_id: None,
         });
         let upper_bound_position = self.trail.len();
         self.trail.push(ConstraintProgrammingTrailEntry {
@@ -228,6 +228,7 @@ impl Assignments {
             old_upper_bound: upper_bound,
             reason: None,
             range_end: None,
+            interval_id: None,
         });
 
         let _ = self.domains.push(IntegerDomain::new(
@@ -576,6 +577,7 @@ impl Assignments {
             old_upper_bound,
             reason,
             range_end: None,
+            interval_id: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -617,6 +619,7 @@ impl Assignments {
             old_upper_bound,
             reason,
             range_end: None,
+            interval_id: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -659,6 +662,7 @@ impl Assignments {
             old_upper_bound,
             reason,
             range_end: None,
+            interval_id: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -729,6 +733,7 @@ impl Assignments {
             old_upper_bound,
             reason,
             range_end: (start != end).then_some(end),
+            interval_id: None,
         });
 
         let checkpoint = self.get_checkpoint();
@@ -839,13 +844,22 @@ impl Assignments {
                 // The values of the interval are removed as a range (which also notifies the
                 // notification engine).
                 let (lower_bound, upper_bound) = self.interval(predicate);
-                return self.remove_range_from_domain(
+                let num_trail_entries_before = self.trail.len();
+                let result = self.remove_range_from_domain(
                     domain_id,
                     lower_bound,
                     upper_bound,
                     reason,
                     notification_engine,
                 );
+
+                // The entries which removed the values are marked as removing them due to the
+                // interval predicate.
+                for entry in &mut self.trail[num_trail_entries_before..] {
+                    entry.interval_id = Some(predicate.interval_id());
+                }
+
+                return result;
             }
             PredicateType::InInterval => {
                 let (lower_bound, upper_bound) = self.interval(predicate);
@@ -1163,6 +1177,14 @@ pub(crate) struct ConstraintProgrammingTrailEntry {
     ///
     /// This is `None` for all other entries (including the removal of a single value).
     pub(crate) range_end: Option<i32>,
+    /// For the entries which removed values because the interval predicate `[x not in [a, b]]`
+    /// was posted, the identifier of the interval `[a, b]` (see [`Predicate`]).
+    ///
+    /// The entry with which the interval predicate became true is considered to have set it to
+    /// true explicitly (see [`ConstraintProgrammingTrailEntry::covers`]), and the values removed
+    /// by these entries are explained by the interval predicate (see
+    /// `State::get_propagation_reason`).
+    pub(crate) interval_id: Option<u32>,
 }
 
 impl ConstraintProgrammingTrailEntry {
@@ -1173,6 +1195,12 @@ impl ConstraintProgrammingTrailEntry {
     pub(crate) fn covers(&self, predicate: Predicate) -> bool {
         if self.predicate == predicate {
             return true;
+        }
+
+        if predicate.is_interval_predicate() {
+            return predicate.get_predicate_type() == PredicateType::NotInInterval
+                && predicate.get_domain() == self.predicate.get_domain()
+                && self.interval_id == Some(predicate.interval_id());
         }
 
         let Some(range_end) = self.range_end else {
@@ -1746,7 +1774,7 @@ impl IntegerDomain {
         let domain_id = entry.predicate.get_domain();
         match entry.predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                unreachable!("trail entries do not contain interval predicates")
             }
             PredicateType::LowerBound => {
                 pumpkin_assert_moderate!(domain_id == self.id);

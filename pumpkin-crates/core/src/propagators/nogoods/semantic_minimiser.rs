@@ -57,11 +57,13 @@ impl SemanticMinimiser {
         self.apply_predicates(nogood);
 
         // Interval predicates are not used for minimisation; they are kept as they are.
-        let interval_predicates: Vec<Predicate> = nogood
+        let mut interval_predicates: Vec<Predicate> = nogood
             .iter()
             .filter(|predicate| predicate.is_interval_predicate())
             .copied()
             .collect();
+        interval_predicates.sort_unstable();
+        interval_predicates.dedup();
 
         let len_before = nogood.len();
 

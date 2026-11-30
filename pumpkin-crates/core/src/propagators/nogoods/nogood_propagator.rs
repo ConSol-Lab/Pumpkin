@@ -477,6 +477,13 @@ impl Propagator for NogoodPropagator {
                             // No propagation is taking place, go to the next nogood.
                             break;
                         }
+                        WatcherProcessingStatus::FalsifiedZeroth if falsified_zeroth.is_some() => {
+                            // The 0-th predicate has already been replaced by a falsified
+                            // predicate, so the nogood cannot propagate; replacing it again would
+                            // leave the watcher of the original 0-th predicate in place (only the
+                            // watcher of the last replaced predicate is removed below).
+                            continue;
+                        }
                         WatcherProcessingStatus::FalsifiedZeroth => {
                             // We have found a predicate which reasons over the same
                             // variable as the 0-th predicate *and* is falsified
@@ -638,7 +645,9 @@ impl Propagator for NogoodPropagator {
             } else {
                 match predicate_to_be_explained.get_predicate_type() {
                     PredicateType::NotInInterval | PredicateType::InInterval => {
-                        unimplemented!("interval predicates are not supported here yet")
+                        unreachable!(
+                            "interval predicates are only propagated by (extended) unit propagation and interval removals"
+                        )
                     }
                     PredicateType::UpperBound => {
                         self.temp_nogood_reason
@@ -651,6 +660,7 @@ impl Propagator for NogoodPropagator {
                                 ) == Some(true)
                                     && (predicate.get_domain() != propagated_domain
                                         || predicate.is_upper_bound_predicate()
+                                        || predicate.is_interval_predicate()
                                         || (predicate.is_not_equal_predicate()
                                             && predicate.get_right_hand_side() > rhs)))
                                     .then_some(predicate)
@@ -667,6 +677,7 @@ impl Propagator for NogoodPropagator {
                                 ) == Some(true)
                                     && (predicate.get_domain() != propagated_domain
                                         || predicate.is_lower_bound_predicate()
+                                        || predicate.is_interval_predicate()
                                         || (predicate.is_not_equal_predicate()
                                             && predicate.get_right_hand_side() < rhs)))
                                     .then_some(predicate)
@@ -903,10 +914,51 @@ impl NogoodPropagator {
                 .map_err(|e| e.into());
         }
 
-        // Now we get the minimum and maximum exception values for propagation; note that the
-        // exceptions are sorted.
-        let min_exception = exceptions.first().copied();
-        let max_exception = exceptions.last().copied();
+        // The unassigned interval predicates over the propagated domain are taken into account as
+        // follows: `[x in [a, b]]` restricts the bounds of the described values (like the
+        // predicates `[x >= a]` and `[x <= b]`), and `[x not in [a, b]]` excludes the values
+        // `[a, b]` (like the predicates `[x != v]` for all `v` in `[a, b]`).
+        let mut lower_value = lower_bound.map(|predicate| predicate.get_right_hand_side());
+        let mut upper_value = upper_bound.map(|predicate| predicate.get_right_hand_side());
+        // The values which are excluded by the predicates, as sorted, non-overlapping ranges.
+        let mut excluded: Vec<(i32, i32)> =
+            exceptions.iter().map(|&value| (value, value)).collect();
+        for &value in &domain_description.equal_values {
+            lower_value = Some(lower_value.map_or(value, |bound| bound.max(value)));
+            upper_value = Some(upper_value.map_or(value, |bound| bound.min(value)));
+        }
+        for &interval_predicate in &domain_description.interval_predicates {
+            let (interval_lower_bound, interval_upper_bound) =
+                context.assignments.interval(interval_predicate);
+            match interval_predicate.get_predicate_type() {
+                PredicateType::InInterval => {
+                    lower_value = Some(lower_value.map_or(interval_lower_bound, |value| {
+                        value.max(interval_lower_bound)
+                    }));
+                    upper_value = Some(upper_value.map_or(interval_upper_bound, |value| {
+                        value.min(interval_upper_bound)
+                    }));
+                }
+                PredicateType::NotInInterval => {
+                    excluded.push((interval_lower_bound, interval_upper_bound));
+                }
+                _ => unreachable!("{interval_predicate} is not an interval predicate"),
+            }
+        }
+        if !domain_description.interval_predicates.is_empty() {
+            // The excluded values outside of the bounds do not influence the described values
+            // (e.g., `[x <= 5] /\ [x not in [7, 9]]` describes the same values as `[x <= 5]`), so
+            // the excluded ranges are restricted to the bounds.
+            excluded = merge_ranges(excluded)
+                .into_iter()
+                .filter_map(|(range_start, range_end)| {
+                    let range_start =
+                        lower_value.map_or(range_start, |value| range_start.max(value));
+                    let range_end = upper_value.map_or(range_end, |value| range_end.min(value));
+                    (range_start <= range_end).then_some((range_start, range_end))
+                })
+                .collect();
+        }
 
         // Now we propagate our nogood
         //
@@ -915,32 +967,48 @@ impl NogoodPropagator {
         //
         // If there is no such predicate in the nogood then there must be one or more holes, and we
         // store the minimum value of this.
-        let lb = lower_bound.map_or_else(
-            || min_exception.unwrap(),
-            |predicate| predicate.get_right_hand_side(),
-        );
+        //
+        // If there are no holes either (which can only be the case with interval predicates),
+        // then the described values are all values up to the upper-bound.
+        let lb = lower_value.unwrap_or_else(|| {
+            excluded
+                .first()
+                .map_or_else(|| upper_value.unwrap() + 1, |&(range_start, _)| range_start)
+        });
 
         // We store the bound of the upper-bound predicate in `ub`; e.g., if we have the
         // predicate [x <= 10], then we store 10
         //
         // If there is no such predicate in the nogood then there must be one or more holes, and we
         // store the maximum value of this.
-        let ub = upper_bound.map_or_else(
-            || max_exception.unwrap(),
-            |predicate| predicate.get_right_hand_side(),
-        );
-        pumpkin_assert_simple!(lb <= ub);
+        //
+        // If there are no holes either (which can only be the case with interval predicates),
+        // then the described values are all values from the lower-bound.
+        let ub = upper_value.unwrap_or_else(|| {
+            excluded
+                .last()
+                .map_or_else(|| lower_value.unwrap() - 1, |&(_, range_end)| range_end)
+        });
+
+        // The described values are empty if the interval predicates are inconsistent with the
+        // other predicates; then the nogood cannot be violated.
+        if lower_value.is_some() && upper_value.is_some() && lb > ub {
+            pumpkin_assert_simple!(!domain_description.interval_predicates.is_empty());
+            return Ok(());
+        }
 
         // We keep track of whether propagation took place.
         let mut propagated = false;
 
         // Now we check whether we can do any bound propagation
-        if upper_bound.is_none() {
+        if upper_value.is_none() {
+            // Without interval predicates, the nogood is semantically minimal (e.g., a single
+            // exception lies above the lower-bound); an excluded interval can overlap with the
+            // lower-bound (e.g., `[x >= 5] /\ [x not in [3, 5]]`).
             pumpkin_assert_simple!(
-                exceptions.len() > 1
-                    || (!exceptions.is_empty()
-                        && lower_bound.is_some()
-                        && ub > lower_bound.unwrap().get_right_hand_side()),
+                !domain_description.interval_predicates.is_empty()
+                    || excluded.len() > 1
+                    || (!excluded.is_empty() && lower_value.is_some() && ub > lower_value.unwrap()),
             );
             // First, if there is no upper-bound predicate ([x <= v]), then we can propagate the
             // upper-bound based on the lower-bound predicate and/or the inequality predicates (note
@@ -991,6 +1059,7 @@ impl NogoodPropagator {
                                 (context.is_predicate_id_satisfied(*predicate_id)
                                     && (predicate.get_domain() != propagated_domain
                                         || predicate.is_upper_bound_predicate()
+                                        || predicate.is_interval_predicate()
                                         || (predicate.is_not_equal_predicate()
                                             && predicate.get_right_hand_side() > ub)))
                                     .then_some(predicate)
@@ -1012,7 +1081,7 @@ impl NogoodPropagator {
             }
         }
 
-        if lower_bound.is_none() {
+        if lower_value.is_none() {
             // First, if there is no lower-bound predicate ([x >= v]), then we can propagate the
             // lower-bound based on the upper-bound predicate and/or the inequality predicates (note
             // that there must be one or more holes due to semantic minimisation and unit
@@ -1060,6 +1129,7 @@ impl NogoodPropagator {
                                 (context.is_predicate_id_satisfied(*predicate_id)
                                     && (predicate.get_domain() != propagated_domain
                                         || predicate.is_lower_bound_predicate()
+                                        || predicate.is_interval_predicate()
                                         || (predicate.is_not_equal_predicate()
                                             && predicate.get_right_hand_side() < lb)))
                                     .then_some(predicate)
@@ -1125,8 +1195,19 @@ impl NogoodPropagator {
         // Interval literals are only used for nogoods which are stored (such that the
         // explanation can be lazy) and outside of the root (where they would not shorten any
         // learned nogood).
-        let interval_literal_min_run_length = interval_literal_min_run_length
-            .filter(|_| nogood_id.is_some() && context.get_checkpoint() > 0);
+        //
+        // The gaps of interval predicates should only contain values for which all predicates over
+        // `propagated_domain` in the nogood hold (see below); this is not determined for
+        // (satisfied) interval predicates over `propagated_domain`, in which case the gaps are
+        // removed without posting interval predicates.
+        let interval_literal_min_run_length = interval_literal_min_run_length.filter(|_| {
+            nogood_id.is_some()
+                && context.get_checkpoint() > 0
+                && !nogood.iter().any(|predicate_id| {
+                    let predicate = context.get_predicate(*predicate_id);
+                    predicate.get_domain() == propagated_domain && predicate.is_interval_predicate()
+                })
+        });
 
         // When interval literals are used, the gaps are determined by the nogood rather than the
         // current domain, such that the same gap always leads to the same interval literal.
@@ -1136,8 +1217,8 @@ impl NogoodPropagator {
         // `propagated_domain` in the nogood hold, including those which are already satisfied
         // (which are not part of the description). The values which are excluded by this are
         // not in the domain, so they would not be removed anyway.
-        let all_exceptions: Vec<i32>;
-        let (exceptions, lb, ub) = if interval_literal_min_run_length.is_some() {
+        let all_exceptions: Vec<(i32, i32)>;
+        let (excluded, lb, ub) = if interval_literal_min_run_length.is_some() {
             let (mut gaps_lower_bound, mut gaps_upper_bound) = (lb, ub);
             let mut nogood_exceptions = Vec::new();
             for predicate_id in nogood {
@@ -1148,7 +1229,9 @@ impl NogoodPropagator {
                 let rhs = predicate.get_right_hand_side();
                 match predicate.get_predicate_type() {
                     PredicateType::NotInInterval | PredicateType::InInterval => {
-                        unimplemented!("interval predicates are not supported here yet")
+                        unreachable!(
+                            "interval predicates are not used if there are interval predicates over the domain"
+                        )
                     }
                     PredicateType::LowerBound => gaps_lower_bound = gaps_lower_bound.max(rhs),
                     PredicateType::UpperBound => gaps_upper_bound = gaps_upper_bound.min(rhs),
@@ -1161,13 +1244,16 @@ impl NogoodPropagator {
             }
             nogood_exceptions.sort_unstable();
             nogood_exceptions.dedup();
-            all_exceptions = nogood_exceptions;
+            all_exceptions = nogood_exceptions
+                .into_iter()
+                .map(|value| (value, value))
+                .collect();
             (&all_exceptions[..], gaps_lower_bound, gaps_upper_bound)
         } else {
-            (&exceptions[..], lb, ub)
+            (&excluded[..], lb, ub)
         };
 
-        for gap in gaps_between_exceptions(exceptions, lb, ub) {
+        for gap in gaps_between_excluded_ranges(excluded, lb, ub) {
             propagated |= Self::remove_gap(
                 context,
                 nogood,
@@ -1230,7 +1316,8 @@ impl NogoodPropagator {
 
                 let describing_predicate_id = last_describing_predicate_id
                     .expect("Expected a predicate describing the domain");
-                let literal = context.interval_literal(propagated_domain, gap_start, gap_end);
+                let not_in_gap =
+                    context.not_in_interval_predicate(propagated_domain, gap_start, gap_end);
                 let reason = Reason::DynamicLazy(
                     LazyNogoodExplanation::new()
                         .with_nogood_id(nogood_id)
@@ -1239,7 +1326,7 @@ impl NogoodPropagator {
                         .into(),
                 );
 
-                let result = context.post(literal.get_false_predicate(), reason);
+                let result = context.post(not_in_gap, reason);
                 if result.is_err() {
                     statistics
                         .extended_propagation_statistics
@@ -1304,6 +1391,14 @@ impl NogoodPropagator {
         inference_code: InferenceCode,
         context: &mut PropagationContext,
     ) {
+        // The watchers assume that the predicates in a nogood are distinct.
+        pumpkin_assert_moderate!(
+            nogood.iter().enumerate().all(|(index, predicate)| {
+                !predicate.is_interval_predicate() || !nogood[..index].contains(predicate)
+            }),
+            "Expected the interval predicates in the learned nogood {nogood:?} to be distinct"
+        );
+
         if self
             .propagation_mode
             .can_be_added_as_permanent(context, &nogood)
@@ -1558,6 +1653,12 @@ pub(crate) struct DomainDescription {
     num_describing_domain: usize,
     /// The last added unassigned predicate describing the domain.
     last_describing_predicate_id: Option<PredicateId>,
+    /// The unassigned interval predicates describing the domain.
+    interval_predicates: Vec<Predicate>,
+    /// The values of the unassigned equality predicates describing the domain; without interval
+    /// predicates, semantic minimisation ensures that such a predicate is the only one describing
+    /// the domain.
+    equal_values: Vec<i32>,
 }
 
 impl DomainDescription {
@@ -1592,6 +1693,8 @@ impl DomainDescription {
         self.exceptions.clear();
         self.num_describing_domain = 0;
         self.last_describing_predicate_id = None;
+        self.interval_predicates.clear();
+        self.equal_values.clear();
     }
 
     /// Adds the provided unassigned predicate over the described domain to the description.
@@ -1606,7 +1709,7 @@ impl DomainDescription {
         self.last_describing_predicate_id = Some(predicate_id);
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                unimplemented!("interval predicates are not supported here yet")
+                self.interval_predicates.push(predicate);
             }
             PredicateType::UpperBound => {
                 pumpkin_assert_simple!(self.upper_bound.is_none());
@@ -1617,7 +1720,7 @@ impl DomainDescription {
                 self.lower_bound = Some(predicate)
             }
             PredicateType::NotEqual => self.exceptions.push(predicate.get_right_hand_side()),
-            PredicateType::Equal => {}
+            PredicateType::Equal => self.equal_values.push(predicate.get_right_hand_side()),
         }
     }
 
@@ -1650,24 +1753,37 @@ impl DomainDescription {
 /// provided `exceptions`, which should be strictly increasing.
 ///
 /// Rather than going over all exceptions, it starts from the first exception in the range.
-fn gaps_between_exceptions(
-    exceptions: &[i32],
+fn gaps_between_excluded_ranges(
+    excluded: &[(i32, i32)],
     lower_bound: i32,
     upper_bound: i32,
 ) -> impl Iterator<Item = (i32, i32)> + '_ {
-    let first_exception_index = exceptions.partition_point(|&exception| exception < lower_bound);
+    let first_range_index = excluded.partition_point(|&(_, range_end)| range_end < lower_bound);
     let mut gap_start = lower_bound;
-    exceptions[first_exception_index..]
+    excluded[first_range_index..]
         .iter()
-        .take_while(move |&&exception| exception <= upper_bound)
-        .map(|exception| exception - 1)
-        .chain(std::iter::once(upper_bound))
-        .filter_map(move |gap_end| {
+        .take_while(move |&&(range_start, _)| range_start <= upper_bound)
+        .map(|&(range_start, range_end)| (range_start - 1, range_end))
+        .chain(std::iter::once((upper_bound, upper_bound)))
+        .filter_map(move |(gap_end, range_end)| {
             let gap = (gap_start <= gap_end).then_some((gap_start, gap_end));
-            // The next gap starts after the exception.
-            gap_start = gap_end + 2;
+            // The next gap starts after the excluded range.
+            gap_start = gap_start.max(range_end + 1);
             gap
         })
+}
+
+/// Sorts the provided ranges (both bounds inclusive) and merges the overlapping and adjacent ones.
+fn merge_ranges(mut ranges: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(ranges.len());
+    for (range_start, range_end) in ranges {
+        match merged.last_mut() {
+            Some(last) if range_start <= last.1.saturating_add(1) => last.1 = last.1.max(range_end),
+            _ => merged.push((range_start, range_end)),
+        }
+    }
+    merged
 }
 
 /// Fills `domain_description` with the unassigned predicates concerning the provided domain and
@@ -2853,27 +2969,46 @@ mod tests {
         (state, x, y)
     }
 
+    /// Returns whether the provided interval predicate was posted, i.e., whether it is explicitly
+    /// set to true by a trail entry.
+    fn is_posted(state: &State, predicate: crate::predicates::Predicate) -> bool {
+        state
+            .assignments
+            .get_trail_position(&predicate)
+            .is_some_and(|position| {
+                state
+                    .assignments
+                    .get_trail_entry(position)
+                    .covers(predicate)
+            })
+    }
+
     #[test]
-    fn extended_propagation_removes_runs_with_interval_literals() {
+    fn extended_propagation_removes_runs_with_interval_predicates() {
         let (mut state, x, y) = propagate_nogood_with_runs(2);
 
-        assert_eq!(state.interval_literals.num_definitions(), 2);
         for (lower_bound, upper_bound) in [(2, 4), (6, 8)] {
-            let literal =
+            let not_in_run =
                 state
-                    .get_propagation_context()
-                    .interval_literal(x, lower_bound, upper_bound);
-            assert_eq!(state.get_literal_value(literal), Some(false));
+                    .assignments
+                    .not_in_interval_predicate(x, lower_bound, upper_bound);
+            assert!(is_posted(&state, not_in_run));
 
             // The explanation consists of the predicates over the other variables.
             let mut reason = vec![];
-            let _ = state.get_propagation_reason(
-                literal.get_false_predicate(),
+            let _ = state.get_propagation_reason(not_in_run, &mut reason, CurrentNogood::empty());
+            assert!(!reason.is_empty());
+            assert!(reason.iter().all(|predicate| predicate.get_domain() == y));
+
+            // The removed values are explained by the interval predicate.
+            let mut reason = vec![];
+            let inference_code = state.get_propagation_reason(
+                predicate!(x != lower_bound),
                 &mut reason,
                 CurrentNogood::empty(),
             );
-            assert!(!reason.is_empty());
-            assert!(reason.iter().all(|predicate| predicate.get_domain() == y));
+            assert!(inference_code.is_none());
+            assert_eq!(reason, vec![not_in_run]);
         }
 
         assert!(
@@ -2885,14 +3020,20 @@ mod tests {
     fn extended_propagation_removes_short_runs_value_by_value() {
         let (state, x, _) = propagate_nogood_with_runs(4);
 
-        assert_eq!(state.interval_literals.num_definitions(), 0);
+        assert!(
+            state
+                .assignments
+                .trail
+                .iter()
+                .all(|entry| entry.interval_id.is_none())
+        );
         assert!(
             (0..=10).all(|value| state.contains(x, value) == [0, 1, 5, 9, 10].contains(&value))
         );
     }
 
     /// An exception which is already true when the nogood propagates should still split the
-    /// runs: falsifying `[x in [2, 8]]` would not be explained by the predicates over the other
+    /// runs: `[x not in [2, 8]]` would not be explained by the predicates over the other
     /// variables, since the nogood does not exclude `x = 5`.
     #[test]
     fn satisfied_exception_splits_runs() {
@@ -2938,13 +3079,116 @@ mod tests {
         let _ = state.post(predicate!(y == 1)).expect("in the domain");
         state.propagate_to_fixed_point().expect("no conflict");
 
-        assert_eq!(state.interval_literals.num_definitions(), 2);
         for (lower_bound, upper_bound) in [(2, 4), (6, 8)] {
-            let literal =
+            let not_in_run =
                 state
-                    .get_propagation_context()
-                    .interval_literal(x, lower_bound, upper_bound);
-            assert_eq!(state.get_literal_value(literal), Some(false));
+                    .assignments
+                    .not_in_interval_predicate(x, lower_bound, upper_bound);
+            assert!(is_posted(&state, not_in_run));
         }
+        let not_in_both_runs = state.assignments.not_in_interval_predicate(x, 2, 8);
+        assert!(!is_posted(&state, not_in_both_runs));
+    }
+
+    /// Adds the provided nogood (which can contain interval predicates over `x`) at the root,
+    /// makes `[y == 1]` true and returns the remaining domain of `x`.
+    fn domain_after_propagating_interval_nogood(
+        create_nogood: impl FnOnce(&mut State, DomainId, DomainId) -> Vec<crate::predicates::Predicate>,
+    ) -> Vec<i32> {
+        let mut state = State::default();
+        let nogood_handle = state.add_propagator(NogoodPropagatorConstructor::new(
+            0,
+            LearningOptions::default(),
+            PropagationMode::ExtendedNogoodPropagation,
+            Priority::High,
+        ));
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 1, None);
+
+        let nogood = create_nogood(&mut state, x, y);
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = state.add_inference_checker(
+            constraint_tag,
+            NogoodLabel,
+            NogoodChecker {
+                nogood: nogood
+                    .iter()
+                    .flat_map(|&predicate| state.assignments.expand_interval_predicate(predicate))
+                    .collect::<Vec<_>>()
+                    .into(),
+            },
+        );
+        let (nogood_propagator, mut context) = state.get_propagator_mut_with_context(nogood_handle);
+        nogood_propagator
+            .expect("the handle refers to the nogood propagator")
+            .add_nogood(nogood, inference_code, &mut context);
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        state.new_checkpoint();
+        let _ = state.post(predicate!(y == 1)).expect("in the domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        (0..=10).filter(|&value| state.contains(x, value)).collect()
+    }
+
+    #[test]
+    fn extended_propagation_excludes_not_in_interval_predicates() {
+        let domain = domain_after_propagating_interval_nogood(|state, x, y| {
+            vec![
+                predicate!(y == 1),
+                state.assignments.not_in_interval_predicate(x, 3, 5),
+                predicate!(x >= 2),
+                predicate!(x <= 8),
+            ]
+        });
+        assert_eq!(domain, vec![0, 1, 3, 4, 5, 9, 10]);
+    }
+
+    #[test]
+    fn extended_propagation_restricts_to_in_interval_predicates() {
+        let domain = domain_after_propagating_interval_nogood(|state, x, y| {
+            vec![
+                predicate!(y == 1),
+                !state.assignments.not_in_interval_predicate(x, 3, 6),
+                predicate!(x != 4),
+            ]
+        });
+        assert_eq!(domain, vec![0, 1, 2, 4, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn extended_propagation_with_only_not_in_interval_predicates_propagates_bounds() {
+        let domain = domain_after_propagating_interval_nogood(|state, x, y| {
+            vec![
+                predicate!(y == 1),
+                state.assignments.not_in_interval_predicate(x, 3, 5),
+                state.assignments.not_in_interval_predicate(x, 7, 8),
+            ]
+        });
+        assert_eq!(domain, vec![3, 4, 5, 7, 8]);
+    }
+
+    #[test]
+    fn extended_propagation_ignores_excluded_intervals_outside_of_the_bounds() {
+        let domain = domain_after_propagating_interval_nogood(|state, x, y| {
+            vec![
+                predicate!(y == 1),
+                state.assignments.not_in_interval_predicate(x, 7, 9),
+                predicate!(x <= 5),
+            ]
+        });
+        assert_eq!(domain, vec![6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn extended_propagation_takes_equality_predicates_into_account() {
+        let domain = domain_after_propagating_interval_nogood(|state, x, y| {
+            vec![
+                predicate!(y == 1),
+                predicate!(x == 4),
+                state.assignments.not_in_interval_predicate(x, 6, 8),
+            ]
+        });
+        assert_eq!(domain, vec![0, 1, 2, 3, 5, 6, 7, 8, 9, 10]);
     }
 }

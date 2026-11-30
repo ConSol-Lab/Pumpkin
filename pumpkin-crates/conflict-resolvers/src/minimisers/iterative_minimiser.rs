@@ -435,9 +435,18 @@ impl IterativeMinimiser {
         predicate: Predicate,
         context: &mut ConflictAnalysisContext,
     ) -> ProcessingResult {
-        // Interval predicates are not used for minimisation.
+        // Interval predicates are not used for minimisation; they are only redundant if they are
+        // already part of the nogood.
         if predicate.is_interval_predicate() {
-            return ProcessingResult::NotRedundant;
+            let is_present = self
+                .domains
+                .get(&predicate.get_domain())
+                .is_some_and(|entry| entry.interval_predicates.contains(&predicate));
+            return if is_present {
+                ProcessingResult::Redundant
+            } else {
+                ProcessingResult::NotRedundant
+            };
         }
 
         let domain = predicate.get_domain();

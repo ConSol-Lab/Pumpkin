@@ -461,7 +461,9 @@ impl PredicateTracker {
                 for predicate_type in self.nodes[greater as usize].get_predicate_types() {
                     match predicate_type {
                         PredicateType::NotInInterval | PredicateType::InInterval => {
-                            unimplemented!("interval predicates are not supported here yet")
+                            unreachable!(
+                                "interval predicates are not tracked by the predicate trackers"
+                            )
                         }
                         PredicateType::UpperBound | PredicateType::Equal => {
                             self.predicate_has_been_falsified(
@@ -538,7 +540,9 @@ impl PredicateTracker {
                 for predicate_type in self.nodes[smaller as usize].get_predicate_types() {
                     match predicate_type {
                         PredicateType::NotInInterval | PredicateType::InInterval => {
-                            unimplemented!("interval predicates are not supported here yet")
+                            unreachable!(
+                                "interval predicates are not tracked by the predicate trackers"
+                            )
                         }
                         PredicateType::LowerBound | PredicateType::Equal => {
                             self.predicate_has_been_falsified(

@@ -179,6 +179,40 @@ impl ConflictAnalysisContext<'_> {
     /// The same as [`ConflictAnalysisContext::get_propagation_reason`], given that
     /// `trail_position` is the trail position of the provided [`Predicate`]; this avoids looking
     /// up the trail position again if it is already known.
+    /// Replaces the disequality predicates in `predicates` of which the value was removed when an
+    /// interval predicate was posted by that interval predicate, provided that it was true at
+    /// `max_trail_position`; duplicate interval predicates are removed.
+    ///
+    /// Since the interval predicate implies the disequality predicate, `predicates` can be a reason
+    /// for a predicate at `max_trail_position` or a conflict nogood.
+    pub fn replace_values_by_interval_predicates(
+        &self,
+        predicates: &mut Vec<Predicate>,
+        max_trail_position: usize,
+    ) {
+        let mut interval_predicates: Vec<Predicate> = predicates
+            .iter()
+            .filter(|predicate| predicate.is_interval_predicate())
+            .copied()
+            .collect();
+
+        let mut index = 0;
+        while index < predicates.len() {
+            if let Some(interval_predicate) = self
+                .state
+                .interval_predicate_explaining(predicates[index], max_trail_position)
+            {
+                if interval_predicates.contains(&interval_predicate) {
+                    let _ = predicates.swap_remove(index);
+                    continue;
+                }
+                interval_predicates.push(interval_predicate);
+                predicates[index] = interval_predicate;
+            }
+            index += 1;
+        }
+    }
+
     pub fn get_propagation_reason_at(
         &mut self,
         predicate: Predicate,
@@ -325,8 +359,17 @@ impl ConflictAnalysisContext<'_> {
             self.state.add_inference_checker(
                 constraint_tag,
                 NogoodLabel,
+                // Checkers do not know the meaning of interval predicates, so these are expanded
+                // into the predicates over single values which are equivalent to them.
                 NogoodChecker {
-                    nogood: learned_nogood.predicates.clone().into(),
+                    nogood: learned_nogood
+                        .predicates
+                        .iter()
+                        .flat_map(|&predicate| {
+                            self.state.assignments.expand_interval_predicate(predicate)
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
                 },
             )
         } else {

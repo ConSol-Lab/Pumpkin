@@ -252,14 +252,8 @@ impl AnalysisMode {
                     return true;
                 };
 
-                // Extended nogood propagation does not reason about interval predicates over the
-                // propagated variable; it then falls back to unit propagation, which can only
-                // propagate if the interval predicate is the only predicate over the variable.
-                if predicates
-                    .iter()
-                    .any(|predicate| predicate.is_interval_predicate())
-                {
-                    return predicates.len() == 1;
+                if has_unpropagatable_interval_predicate(predicates.iter().copied(), context) {
+                    return false;
                 }
 
                 // First, we compute the bounds described by the predicates, where the holes
@@ -274,10 +268,15 @@ impl AnalysisMode {
                         predicate.get_domain() == domain,
                         "Expected the predicates to be over a single variable"
                     );
+                    // The interval predicates are from previous checkpoints (see above), so they
+                    // remain true after backjumping and do not influence which bound is propagated.
+                    if predicate.is_interval_predicate() {
+                        continue;
+                    }
                     let value = predicate.get_right_hand_side();
                     match predicate.get_predicate_type() {
                         PredicateType::NotInInterval | PredicateType::InInterval => {
-                            unreachable!("interval predicates are handled above")
+                            unreachable!("interval predicates are skipped")
                         }
                         PredicateType::LowerBound => lower_bound = lower_bound.max(value),
                         PredicateType::UpperBound => upper_bound = upper_bound.min(value),
@@ -395,4 +394,27 @@ impl AnalysisMode {
             AnalysisMode::OneUIP | AnalysisMode::AllDecision => {}
         }
     }
+}
+
+/// Returns whether the predicates over a single variable from the current checkpoint (among the
+/// provided predicates over that variable) contain an interval predicate together with other
+/// predicates.
+///
+/// After backjumping, these predicates are unassigned, and extended nogood propagation does not
+/// propagate a nogood in which an interval predicate is one of several unassigned predicates over
+/// the propagated variable; CPIP-based analysis therefore continues resolving in that case.
+fn has_unpropagatable_interval_predicate(
+    predicates: impl IntoIterator<Item = Predicate>,
+    context: &ConflictAnalysisContext,
+) -> bool {
+    let mut num_current_checkpoint = 0;
+    let mut has_interval_predicate = false;
+    for predicate in predicates {
+        if context.get_checkpoint_for_predicate(predicate) == Some(context.get_checkpoint()) {
+            num_current_checkpoint += 1;
+            has_interval_predicate |= predicate.is_interval_predicate();
+        }
+    }
+
+    has_interval_predicate && num_current_checkpoint > 1
 }

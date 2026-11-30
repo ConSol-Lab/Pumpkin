@@ -320,6 +320,18 @@ impl PropagationContext<'_> {
         }
     }
 
+    /// Returns the interval predicate `[domain not in [lower_bound, upper_bound]]` (see
+    /// [`Predicate`]).
+    pub(crate) fn not_in_interval_predicate(
+        &mut self,
+        domain: DomainId,
+        lower_bound: i32,
+        upper_bound: i32,
+    ) -> Predicate {
+        self.assignments
+            .not_in_interval_predicate(domain, lower_bound, upper_bound)
+    }
+
     /// Returns whether any of the values `start..=end` (both inclusive) is in the domain of `var`.
     ///
     /// This can be used to avoid creating a reason for [`PropagationContext::remove_range`] when

@@ -1084,6 +1084,15 @@ impl State {
         // 1) The predicate is explicitly present on the trail (possibly as one of the values
         //    removed by a trail entry which removes a range of values).
         if trail_entry.covers(predicate) {
+            // A value which was removed because an interval predicate was posted is explained by
+            // that interval predicate (which in turn is explained by the reason of the entry).
+            if let Some(interval_predicate) =
+                self.interval_predicate_explaining(predicate, trail_position)
+            {
+                reason_buffer.extend([interval_predicate]);
+                return None;
+            }
+
             let reason_ref = trail_entry.reason?;
 
             let explanation_context = ExplanationContext::new(
@@ -1349,6 +1358,37 @@ impl State {
 }
 
 impl State {
+    /// If the provided disequality predicate is true because its value was removed when an
+    /// interval predicate was posted, then returns that interval predicate, provided that it was
+    /// true at `max_trail_position`.
+    ///
+    /// The interval predicate implies the disequality predicate, so it can replace the disequality
+    /// predicate in a reason or a nogood; the trail position condition ensures that a reason does
+    /// not contain predicates which became true after the predicate it explains.
+    pub(crate) fn interval_predicate_explaining(
+        &self,
+        predicate: Predicate,
+        max_trail_position: usize,
+    ) -> Option<Predicate> {
+        if !predicate.is_not_equal_predicate() {
+            return None;
+        }
+
+        let trail_position = self.assignments.get_trail_position(&predicate)?;
+        let trail_entry = self.assignments.get_trail_entry(trail_position);
+        if !trail_entry.covers(predicate) {
+            return None;
+        }
+
+        let interval_predicate = Predicate::new_interval(
+            predicate.get_domain(),
+            PredicateType::NotInInterval,
+            trail_entry.interval_id?,
+        );
+        (self.assignments.get_trail_position(&interval_predicate)? <= max_trail_position)
+            .then_some(interval_predicate)
+    }
+
     /// Adds predicates over single values to `reason_buffer` which imply the provided interval
     /// predicate, and which were true at the provided trail position (at which the interval
     /// predicate became true).
