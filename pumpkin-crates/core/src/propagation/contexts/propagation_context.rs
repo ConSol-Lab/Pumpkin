@@ -8,6 +8,7 @@ use crate::engine::TrailedValues;
 use crate::engine::notifications::NotificationEngine;
 use crate::engine::notifications::Watchers;
 use crate::engine::predicates::predicate::Predicate;
+use crate::engine::predicates::predicate::PredicateType;
 use crate::engine::reason::Reason;
 use crate::engine::reason::ReasonStore;
 use crate::engine::reason::StoredReason;
@@ -287,35 +288,153 @@ impl PropagationContext<'_> {
         }
     }
 
-    /// Removes the values `start..=end` (both inclusive) from the domain of `domain_id`, i.e.,
-    /// it sets the predicates `[domain_id != v]` for all `start <= v <= end` to true, with the
-    /// provided reason.
+    /// Removes the values `start..=end` (both inclusive) from the domain of `var`, i.e., it sets
+    /// the predicates `[var != v]` for all `start <= v <= end` to true, with the provided reason.
     ///
-    /// The values which are not in the domain are skipped, and every maximal run of consecutive
-    /// values which are in the domain is removed using a single trail entry; all of these share
-    /// the provided reason, which should thus explain the removal of the whole range.
+    /// This is equivalent to calling [`PropagationContext::post`] with `[var != v]` for every
+    /// value `v` in the range (with the same reason), but it is cheaper: the removed values are
+    /// stored as a range, rather than one value at a time.
     ///
+    /// # Reason
+    /// A single reason is stored for the whole range, and it is used to explain every removed
+    /// value. Hence, the reason should imply `[var != v]` for *every* `start <= v <= end`, not just
+    /// for some of them. During conflict analysis, the explanation of `[var != v]` for any value
+    /// `v` in the range is this reason.
+    ///
+    /// # Values outside of the domain
+    /// The range does not need to be within the domain of `var`:
+    /// - Values outside of the bounds of `var` are ignored.
+    /// - Values which have already been removed (holes) are skipped; these keep their original
+    ///   reason.
+    ///
+    /// If none of the values are in the domain, then this method does nothing.
+    ///
+    /// # Trail entries
+    /// If `var` is a domain or an affine view over a domain, then the range is translated to a
+    /// range of the underlying domain, and every maximal run of consecutive values of the
+    /// underlying domain which are removed uses a single trail entry (see the examples below).
+    /// Otherwise (e.g., for constants), the values are removed one by one. All of the trail
+    /// entries share the provided reason.
+    ///
+    /// # Empty domains
     /// If the domain becomes empty, then the [`EmptyDomainConflict`] error is returned. At that
-    /// point, no-more propagation should happen.
-    pub fn remove_range(
+    /// point, no-more propagation should happen. The trigger of the conflict is the removal of
+    /// the last value in the domain (i.e., the predicate `[x != v]` where `v` is the largest value
+    /// in the domain of the underlying domain `x`), as is the case when posting a disequality
+    /// predicate which empties the domain.
+    ///
+    /// # Examples
+    /// Removing a range which contains an existing hole; the range is split into the runs of
+    /// values which are still in the domain:
+    /// ```text
+    /// x in {0, 1, 2, 3, 7, 8, 9, 10}           (i.e., [0, 10] with the hole [4, 6])
+    /// remove_range(&x, 2, 8, reason)
+    /// x in {0, 1, 9, 10}                       (trail entries: [2, 3] and [7, 8])
+    /// ```
+    ///
+    /// Removing a range which partially lies outside of the bounds; this moves the lower-bound:
+    /// ```text
+    /// x in [0, 10]
+    /// remove_range(&x, -5, 3, reason)
+    /// x in [4, 10]                             (trail entry: [0, 3])
+    /// ```
+    ///
+    /// Removing a range of an affine view; the values of the view `y = 2x + 1` in `[4, 9]` (i.e.,
+    /// 5, 7, and 9) correspond to the values `[2, 4]` of `x`:
+    /// ```text
+    /// x in [0, 10], y = 2x + 1
+    /// remove_range(&y, 4, 9, reason)
+    /// x in {0, 1, 5, 6, 7, 8, 9, 10}           (trail entry: [2, 4] of x)
+    /// ```
+    ///
+    /// Removing a range which contains all values in the domain:
+    /// ```text
+    /// x in [3, 5]
+    /// remove_range(&x, 0, 10, reason)          (returns an `EmptyDomainConflict` triggered by
+    ///                                           [x != 5]; the values [3, 4] are removed with the
+    ///                                           provided reason)
+    /// ```
+    pub fn remove_range<Var: IntegerVariable>(
         &mut self,
-        domain_id: DomainId,
+        var: &Var,
         start: i32,
         end: i32,
         reason: impl Into<Reason>,
     ) -> Result<(), EmptyDomainConflict> {
+        // For a domain (or an affine view over a domain), the values `start..=end` of `var`
+        // correspond to the values of the underlying domain which satisfy both of these
+        // predicates; one is a lower-bound and the other is an upper-bound predicate over the
+        // underlying domain (which are swapped if the view has a negative scale).
+        //
+        // For example:
+        // - For the domain `x`, these are `[x >= start]` and `[x <= end]`.
+        // - For the view `y = 2x + 1` with `start = 4` and `end = 9`, these are `[x >= 2]` (since
+        //   `2x + 1 >= 4` iff `x >= 1.5`) and `[x <= 4]`.
+        // - For the view `y = -x` with `start = -8` and `end = -5`, these are `[x <= 8]` and `[x >=
+        //   5]`; note that the lower-bound of `y` becomes an upper-bound of `x`.
+        // - For a constant, these are trivially true or false predicates, which are neither
+        //   lower-bound nor upper-bound predicates; there is no underlying domain in that case.
+        let lower = var.lower_bound_predicate(start);
+        let upper = var.upper_bound_predicate(end);
+        let range_of_underlying_domain =
+            match (lower.get_predicate_type(), upper.get_predicate_type()) {
+                (PredicateType::LowerBound, PredicateType::UpperBound) => {
+                    Some((lower.get_right_hand_side(), upper.get_right_hand_side()))
+                }
+                (PredicateType::UpperBound, PredicateType::LowerBound) => {
+                    Some((upper.get_right_hand_side(), lower.get_right_hand_side()))
+                }
+                _ => None,
+            }
+            .filter(|_| lower.get_domain() == upper.get_domain());
+
+        // We reserve a slot for the reason up front, since the trail entries need to refer to it;
+        // the reason itself is only stored if a value was actually removed (see below).
         let slot = self.reason_store.new_slot();
 
-        let modification_result = self.assignments.remove_range_from_domain(
-            domain_id,
-            start,
-            end,
-            Some(slot.reason_ref()),
-            self.notification_engine,
-        );
+        let modification_result = if let Some((range_start, range_end)) = range_of_underlying_domain
+        {
+            // The values of the underlying domain are removed as runs of consecutive values,
+            // skipping the values which are not in the domain.
+            self.assignments.remove_range_from_domain(
+                lower.get_domain(),
+                range_start,
+                range_end,
+                Some(slot.reason_ref()),
+                self.notification_engine,
+            )
+        } else {
+            // Otherwise (e.g., for constants), we remove the values within the bounds one by one,
+            // all sharing the same reason. We only go over the values within the bounds of `var`
+            // to avoid iterating over a (potentially large) range of values which are not in the
+            // domain anyway.
+            let first_value = start.max(var.lower_bound(self.assignments));
+            let last_value = end.min(var.upper_bound(self.assignments));
+
+            let mut modification_result = Ok(false);
+            for value in first_value..=last_value {
+                match self.assignments.post_predicate(
+                    var.disequality_predicate(value),
+                    Some(slot.reason_ref()),
+                    self.notification_engine,
+                ) {
+                    Ok(true) => modification_result = Ok(true),
+                    Ok(false) => {}
+                    Err(empty_domain) => {
+                        modification_result = Err(empty_domain);
+                        break;
+                    }
+                }
+            }
+            modification_result
+        };
 
         match modification_result {
+            // None of the values were in the domain, so no trail entry refers to the slot and the
+            // reason does not need to be stored.
             Ok(false) => Ok(()),
+            // At least one value was removed; the trail entries refer to the slot, so we store
+            // the reason.
             Ok(true) => {
                 let _ = slot.populate(
                     self.propagator_id,
@@ -323,6 +442,10 @@ impl PropagationContext<'_> {
                 );
                 Ok(())
             }
+            // The domain became empty. The values removed before the last one stay on the trail
+            // (they are valid propagations with the provided reason), while the removal of the
+            // last value is undone and reported as the trigger of the conflict, as is done in
+            // `PropagationContext::post`.
             Err(EmptyDomain) => {
                 let _ = slot.populate(
                     self.propagator_id,

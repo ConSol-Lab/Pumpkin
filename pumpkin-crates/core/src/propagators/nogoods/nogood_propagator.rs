@@ -1005,20 +1005,26 @@ impl NogoodPropagator {
         //   upper-bound of the range to start iterating over.
         //
         //
-        // Hence, we iterate over the range that we have created, removing the values while *not*
-        // removing the values for which there is an inequality predicate.
+        // Hence, we remove the values in the range that we have created, while *not* removing the
+        // values for which there is an inequality predicate (the exceptions). Every gap between
+        // two consecutive exceptions is removed as a single range; the values in a gap which are
+        // not in the domain anymore are skipped.
+        let mut sorted_exceptions = exceptions
+            .into_iter()
+            .filter(|&exception| lb <= exception && exception <= ub)
+            .collect::<Vec<_>>();
+        sorted_exceptions.sort_unstable();
 
-        // The reason consists of:
-        // 1) All predicates which reason over a different domain than the propagated predicate
-        //    (which are all guaranteed to be satisfied)
-        for value_in_domain in lb..=ub {
-            if !exceptions.contains(&value_in_domain)
-                && context.contains(&propagated_domain, value_in_domain)
-            {
-                propagated = true;
-                statistics
-                    .extended_propagation_statistics
-                    .num_extended_disequality_propagations += 1;
+        let mut gap_start = lb;
+        for gap_end in sorted_exceptions
+            .iter()
+            .map(|exception| exception - 1)
+            .chain(std::iter::once(ub))
+        {
+            if gap_start <= gap_end {
+                // The reason consists of:
+                // 1) All predicates which reason over a different domain than the propagated
+                //    predicate (which are all guaranteed to be satisfied)
                 let reason = if let Some(nogood_id) = nogood_id {
                     Reason::DynamicLazy(
                         LazyNogoodExplanation::new()
@@ -1040,14 +1046,26 @@ impl NogoodPropagator {
                     )
                         .into()
                 };
-                let result = context.post(predicate!(propagated_domain != value_in_domain), reason);
+
+                let num_trail_entries_before = context.trail_position();
+                let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
                 if result.is_err() {
                     statistics
                         .extended_propagation_statistics
                         .num_variables_propagated += 1;
                 }
-                result?
+                result?;
+
+                if context.trail_position() > num_trail_entries_before {
+                    propagated = true;
+                    statistics
+                        .extended_propagation_statistics
+                        .num_extended_disequality_propagations += 1;
+                }
             }
+
+            // The next gap starts after the exception.
+            gap_start = gap_end + 2;
         }
 
         if propagated {
