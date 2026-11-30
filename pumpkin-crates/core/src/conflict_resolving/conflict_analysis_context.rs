@@ -176,6 +176,27 @@ impl ConflictAnalysisContext<'_> {
         )
     }
 
+    /// The same as [`ConflictAnalysisContext::get_propagation_reason`], given that
+    /// `trail_position` is the trail position of the provided [`Predicate`]; this avoids looking
+    /// up the trail position again if it is already known.
+    pub fn get_propagation_reason_at(
+        &mut self,
+        predicate: Predicate,
+        trail_position: usize,
+        current_nogood: CurrentNogood<'_>,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+    ) -> Option<InferenceCode> {
+        Self::get_propagation_reason_inner_at(
+            predicate,
+            trail_position,
+            current_nogood,
+            self.proof_log,
+            self.unit_nogood_inference_codes,
+            reason_buffer,
+            self.state,
+        )
+    }
+
     /// Returns the last decision which was made by the solver (if such a decision exists).
     pub fn find_last_decision(&mut self) -> Option<Predicate> {
         self.state.assignments.find_last_decision()
@@ -355,12 +376,41 @@ impl ConflictAnalysisContext<'_> {
         reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
         state: &mut State,
     ) -> Option<InferenceCode> {
-        let inference_code = state.get_propagation_reason(predicate, reason_buffer, current_nogood);
+        let trail_position = state
+            .trail_position(predicate)
+            .unwrap_or_else(|| panic!("The predicate {predicate:?} must be true"));
+
+        Self::get_propagation_reason_inner_at(
+            predicate,
+            trail_position,
+            current_nogood,
+            proof_log,
+            unit_nogood_inference_codes,
+            reason_buffer,
+            state,
+        )
+    }
+
+    /// The same as [`ConflictAnalysisContext::get_propagation_reason_inner`], given that
+    /// `trail_position` is the trail position of the provided [`Predicate`].
+    pub(crate) fn get_propagation_reason_inner_at(
+        predicate: Predicate,
+        trail_position: usize,
+        current_nogood: CurrentNogood<'_>,
+        proof_log: &mut ProofLog,
+        unit_nogood_inference_codes: &HashMap<Predicate, InferenceCode>,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+        state: &mut State,
+    ) -> Option<InferenceCode> {
+        let inference_code = state.get_propagation_reason_at(
+            predicate,
+            trail_position,
+            reason_buffer,
+            current_nogood,
+        );
 
         if let Some(ref ic) = inference_code {
-            let trail_index = state.trail_position(predicate).expect(
-                "an inference code is only present if the propagated predicate is on the trail",
-            );
+            let trail_index = trail_position;
             let trail_entry = state.assignments.get_trail_entry(trail_index);
             let Some(reason_ref) = trail_entry.reason else {
                 return inference_code;

@@ -1,4 +1,5 @@
 use pumpkin_core::asserts::pumpkin_assert_eq_simple;
+use pumpkin_core::asserts::pumpkin_assert_moderate;
 use pumpkin_core::asserts::pumpkin_assert_simple;
 use pumpkin_core::conflict_resolving::ConflictAnalysisContext;
 use pumpkin_core::containers::HashMap;
@@ -88,9 +89,13 @@ impl WorkingNogood {
     }
 
     /// Adds a predicate to the current working nogood which is from the current checkpoint.
+    ///
+    /// The `trail_position` is the trail position of the `predicate` (see
+    /// `State::trail_position`).
     fn add_predicate_current_checkpoint(
         &mut self,
         predicate: Predicate,
+        trail_position: usize,
         context: &mut ConflictAnalysisContext<'_>,
         predicate_id_generator: &mut PredicateIdGenerator,
         mode: AnalysisMode,
@@ -110,7 +115,7 @@ impl WorkingNogood {
         }
 
         // We first retrieve the value that the predicate will get in the heap
-        let heap_value = get_heap_value(predicate, context);
+        let heap_value = get_heap_value(predicate, trail_position, context);
 
         // Next, we restore the key in the heap
         self.to_process_heap.restore_key(predicate_id);
@@ -354,7 +359,7 @@ impl WorkingNogood {
         // which the extended UIP is calculated, this could be multiple elements.
         let mut previous_predicate: Option<Predicate> = None;
         while self.num_current_checkpoint() > 0 {
-            let predicate = self.pop_max_predicate(predicate_id_generator, mode);
+            let (predicate, _) = self.pop_max_predicate(predicate_id_generator, mode);
 
             pumpkin_assert_eq_simple!(
                 previous_predicate.unwrap_or(predicate).get_domain(),
@@ -389,14 +394,25 @@ impl WorkingNogood {
         }
     }
 
-    /// Returns the next [`Predicate`] to resolve upon based on the trail.
+    /// Returns the next [`Predicate`] to resolve upon based on the trail, together with its trail
+    /// position.
+    ///
+    /// The trail position is derived from the value of the predicate in the heap (see
+    /// [`get_heap_value`]), so that it does not need to be looked up again.
     pub(crate) fn pop_max_predicate(
         &mut self,
         predicate_id_generator: &PredicateIdGenerator,
         mode: AnalysisMode,
-    ) -> Predicate {
+    ) -> (Predicate, usize) {
+        let (_, &heap_value) = self
+            .to_process_heap
+            .peek_max()
+            .expect("there should be a predicate to resolve upon");
         let next_predicate_id = self.to_process_heap.pop_max().unwrap();
         let predicate = predicate_id_generator.get_predicate(next_predicate_id);
+        // The heap value is twice the trail position, plus one if the predicate is not
+        // explicitly on the trail.
+        let trail_position = (heap_value / 2) as usize;
 
         mode.predicate_removed_from_nogood(predicate, &mut self.unique_variable_helper);
 
@@ -404,7 +420,7 @@ impl WorkingNogood {
             self.iterative_minimiser.remove_predicate(predicate);
         }
 
-        predicate
+        (predicate, trail_position)
     }
 
     /// Add the predicate to the current conflict nogood if we know it needs to be added.
@@ -448,8 +464,11 @@ impl WorkingNogood {
         context: &mut ConflictAnalysisContext,
         predicate_id_generator: &mut PredicateIdGenerator,
     ) {
-        let dec_level = context
-            .get_checkpoint_for_predicate(predicate)
+        // We look up the checkpoint and the trail position of the predicate once, since both are
+        // used below.
+        let (dec_level, trail_position) = context
+            .get_state()
+            .checkpoint_and_trail_position(predicate)
             .unwrap_or_else(|| {
                 panic!(
                     "Expected predicate {predicate} to be assigned but bounds were ({}, {})",
@@ -500,6 +519,7 @@ impl WorkingNogood {
 
                 self.add_predicate_current_checkpoint(
                     predicate,
+                    trail_position,
                     context,
                     predicate_id_generator,
                     mode,
@@ -746,21 +766,22 @@ impl WorkingNogood {
 /// The idea is that implied predicates (i.e., predicates which are not explicitly on the trail)
 /// should be resolved upon before the predicates which are explicitly on the trail.
 ///
-/// Panics if the provided [`Predicate`] is not currently true on the trail.
-pub(crate) fn get_heap_value(predicate: Predicate, context: &ConflictAnalysisContext<'_>) -> u32 {
-    if context.get_state().is_on_trail(predicate) {
-        context
-            .get_state()
-            .trail_position(predicate)
-            .expect("Predicate should be true during conflict analysis") as u32
-            * 2
+/// The `trail_position` should be the trail position of the provided [`Predicate`] (see
+/// `State::trail_position`); it is passed in to avoid looking it up again.
+pub(crate) fn get_heap_value(
+    predicate: Predicate,
+    trail_position: usize,
+    context: &ConflictAnalysisContext<'_>,
+) -> u32 {
+    pumpkin_assert_moderate!(context.get_state().trail_position(predicate) == Some(trail_position));
+
+    if context
+        .get_state()
+        .is_on_trail_at(predicate, trail_position)
+    {
+        trail_position as u32 * 2
     } else {
-        context
-            .get_state()
-            .trail_position(predicate)
-            .expect("Predicate should be true during conflict analysis") as u32
-            * 2
-            + 1
+        trail_position as u32 * 2 + 1
     }
 }
 
