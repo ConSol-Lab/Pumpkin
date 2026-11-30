@@ -157,6 +157,23 @@ impl Assignments {
 
         id
     }
+
+    /// Registers the domain of a new integer variable which can be created at any checkpoint.
+    ///
+    /// Unlike [`Assignments::grow`], the initial bounds are _not_ placed on the trail; instead
+    /// they are recorded at trail position 0, i.e., as if they were present from the start. As a
+    /// result, backtracking never removes the domain, and [`Assignments::is_initial_bound`]
+    /// treats the bounds as initial bounds.
+    pub(crate) fn grow_permanent(&mut self, lower_bound: i32, upper_bound: i32) -> DomainId {
+        let id = DomainId::new(self.num_domains());
+
+        let _ = self
+            .domains
+            .push(IntegerDomain::new(lower_bound, 0, upper_bound, 0, id));
+        let _ = self.bounds.push((lower_bound, upper_bound));
+
+        id
+    }
     pub fn create_new_integer_variable_sparse(&mut self, mut values: Vec<i32>) -> DomainId {
         assert!(
             !values.is_empty(),

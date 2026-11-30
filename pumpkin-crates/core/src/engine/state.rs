@@ -38,6 +38,9 @@ use crate::propagation::PropagatorId;
 use crate::propagation::PropagatorSpec;
 use crate::propagation::PropagatorVarId;
 use crate::propagation::store::PropagatorStore;
+use crate::propagators::interval_literals::IntervalDefinitionPropagatorConstructor;
+use crate::propagators::interval_literals::IntervalLiteralDefinition;
+use crate::propagators::interval_literals::IntervalLiterals;
 use crate::pumpkin_assert_advanced;
 use crate::pumpkin_assert_eq_simple;
 use crate::pumpkin_assert_extreme;
@@ -77,6 +80,8 @@ pub struct State {
     /// Component responsible for providing notifications for changes to the domains of variables
     /// and/or the polarity [Predicate]s
     pub(crate) notification_engine: NotificationEngine,
+    /// The extension literals of the form `[x in [a, b]]` which can be created during search.
+    pub(crate) interval_literals: IntervalLiterals,
 
     /// The [`ConstraintTag`]s generated for this proof.
     pub(crate) constraint_tags: KeyGenerator<ConstraintTag>,
@@ -112,6 +117,7 @@ impl Default for State {
             propagators: PropagatorStore::default(),
             reason_store: ReasonStore::default(),
             notification_engine: NotificationEngine::default(),
+            interval_literals: IntervalLiterals::default(),
             statistics: StateStatistics::default(),
             constraint_tags: KeyGenerator::default(),
             checkers: CheckerStore::default(),
@@ -202,6 +208,56 @@ impl State {
         self.notification_engine.grow();
 
         domain_id
+    }
+
+    /// Creates a new interval variable which can be created at any checkpoint (e.g., during
+    /// search).
+    ///
+    /// In contrast to [`State::new_interval_variable`], the domain is valid from the root: it is
+    /// _not_ removed when backtracking past the checkpoint at which it was created. This makes it
+    /// suitable for extension variables whose meaning is defined by propagators added later.
+    ///
+    /// For more information on the naming of domains, see [`State::new_interval_variable`].
+    pub fn new_extension_variable(
+        &mut self,
+        lower_bound: i32,
+        upper_bound: i32,
+        name: Option<Arc<str>>,
+    ) -> DomainId {
+        let domain_id = self.assignments.grow_permanent(lower_bound, upper_bound);
+
+        if let Some(name) = name {
+            self.variable_names.add_integer(domain_id, name);
+        }
+
+        self.notification_engine.grow();
+
+        domain_id
+    }
+
+    /// Creates a new Boolean (0-1) variable which can be created at any checkpoint.
+    ///
+    /// See [`State::new_extension_variable`].
+    pub fn new_extension_literal(&mut self, name: Option<Arc<str>>) -> Literal {
+        Literal::new(self.new_extension_variable(0, 1, name))
+    }
+
+    /// Adds the propagator enforcing the definitions of interval literals (see
+    /// [`PropagationContext::interval_literal`]). Does nothing if it was already added.
+    ///
+    /// Interval literals are not supported by proof logging.
+    pub fn add_interval_definition_propagator(&mut self) {
+        if self.interval_literals.handle().is_some() {
+            return;
+        }
+
+        let inference_code =
+            InferenceCode::new(self.new_constraint_tag(), IntervalLiteralDefinition);
+        let handle = self.add_propagator(IntervalDefinitionPropagatorConstructor {
+            inference_code: inference_code.clone(),
+        });
+        self.interval_literals
+            .set_propagator(handle, inference_code);
     }
 
     /// Creates a new sparse domain with the given values.
@@ -474,6 +530,7 @@ impl State {
                 &mut self.assignments,
                 &mut self.reason_store,
                 &mut self.notification_engine,
+                &mut self.interval_literals,
                 handle.propagator_id(),
             ),
         )
@@ -672,6 +729,7 @@ impl State {
                 &mut self.assignments,
                 &mut self.reason_store,
                 &mut self.notification_engine,
+                &mut self.interval_literals,
                 propagator_id,
             );
             propagator.propagate(context)
@@ -698,7 +756,8 @@ impl State {
                         &self.assignments,
                         &self.reason_store,
                         &mut self.propagators,
-                        &self.notification_engine
+                        &self.notification_engine,
+                        &self.interval_literals
                     ),
                     "Checking the propagations performed by the propagator led to inconsistencies!"
                 );
@@ -715,7 +774,8 @@ impl State {
                         &inner.conjunction,
                         &self.propagators[propagator_id],
                         propagator_id,
-                        &self.notification_engine
+                        &self.notification_engine,
+                        &self.interval_literals
                     ));
                 }
 
@@ -780,6 +840,31 @@ impl State {
         }
     }
 
+    /// Moves the definitions in the definitions queue of the interval definition propagator which
+    /// have an unassigned literal to the regular propagation queue.
+    ///
+    /// Returns true if the propagator was enqueued.
+    fn enqueue_interval_definitions_with_unassigned_literal(&mut self) -> bool {
+        let Some(handle) = self.interval_literals.handle() else {
+            return false;
+        };
+
+        let propagator = self
+            .propagators
+            .get_propagator_mut(handle)
+            .expect("the handle refers to the interval definition propagator");
+        if !propagator
+            .move_unassigned_definitions_to_pending(&self.assignments, &self.interval_literals)
+        {
+            return false;
+        }
+
+        let priority = propagator.priority();
+        self.propagator_queue
+            .enqueue_propagator(handle.propagator_id(), priority);
+        true
+    }
+
     /// Performs fixed-point propagation using the propagators defined in the [`State`].
     ///
     /// The posted [`Predicate`]s (using [`State::post`]) and added propagators (using
@@ -804,8 +889,17 @@ impl State {
             );
 
         // Keep propagating until there are unprocessed propagators, or a conflict is detected.
-        while let Some(propagator_id) = self.propagator_queue.pop() {
-            self.propagate_by_id(propagator_id)?;
+        //
+        // At a fixed point, interval definitions which could have missed a propagation and of
+        // which the literal is unassigned are propagated again.
+        loop {
+            while let Some(propagator_id) = self.propagator_queue.pop() {
+                self.propagate_by_id(propagator_id)?;
+            }
+
+            if !self.enqueue_interval_definitions_with_unassigned_literal() {
+                break;
+            }
         }
 
         // Only check fixed point propagation if there was no reported conflict,
@@ -814,7 +908,8 @@ impl State {
             &self.trailed_values,
             &self.assignments,
             &self.propagators,
-            &self.notification_engine
+            &self.notification_engine,
+            &self.interval_literals
         ));
 
         Ok(())
@@ -831,6 +926,23 @@ impl State {
         inference_code: &InferenceCode,
     ) {
         let premises: Vec<_> = premises.into_iter().collect();
+
+        // The definitions of interval literals are checked by rewriting the literals into the
+        // predicates they imply; the inference holds if the premises and the negated consequent
+        // are then mutually exclusive.
+        if self.interval_literals.inference_code() == Some(inference_code) {
+            let expanded = premises
+                .iter()
+                .copied()
+                .chain(consequent.map(|consequent| !consequent))
+                .flat_map(|predicate| self.interval_literals.expand(predicate));
+
+            assert!(
+                VariableState::prepare_for_conflict_check(expanded, None).is_err(),
+                "interval definition inference {premises:?} -> {consequent:?} is not valid",
+            );
+            return;
+        }
 
         let any_checker_accepts_inference =
             self.checkers
@@ -1227,6 +1339,7 @@ impl State {
             &mut self.assignments,
             &mut self.reason_store,
             &mut self.notification_engine,
+            &mut self.interval_literals,
             PropagatorId(0),
         )
     }
@@ -1375,6 +1488,7 @@ mod tests {
             &mut state.assignments,
             &mut state.reason_store,
             &mut state.notification_engine,
+            &mut state.interval_literals,
             PropagatorId::create_from_index(0),
         );
         // The values -9..=-3 of -2 * x correspond to the values 2..=4 of x.
@@ -1393,5 +1507,73 @@ mod tests {
         );
         // The range is removed using a single trail entry.
         assert_eq!(state.assignments.num_trail_entries(), num_trail_entries + 1);
+    }
+
+    #[test]
+    fn extension_variable_survives_backtracking_past_creation() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 2)).expect("no conflict");
+        state.new_checkpoint();
+
+        let y = state.new_extension_variable(0, 10, None);
+        assert!(state.is_implied_by_initial_domain(predicate!(y >= 0)));
+        assert!(state.is_implied_by_initial_domain(predicate!(y <= 10)));
+
+        let _ = state.post(predicate!(y >= 3)).expect("no conflict");
+        state.new_checkpoint();
+        let _ = state.post(predicate!(y <= 7)).expect("no conflict");
+
+        assert!(!state.is_implied_by_initial_domain(predicate!(y >= 3)));
+        assert_eq!(
+            state.get_checkpoint_for_predicate(predicate!(y >= 3)),
+            Some(2)
+        );
+        assert_eq!(
+            state.get_checkpoint_for_predicate(predicate!(y <= 7)),
+            Some(3)
+        );
+
+        let _ = state.restore_to(2);
+        assert_eq!(state.lower_bound(y), 3);
+        assert_eq!(state.upper_bound(y), 10);
+
+        let _ = state.restore_to(0);
+        assert_eq!(state.lower_bound(x), 0);
+        assert_eq!(state.lower_bound(y), 0);
+        assert_eq!(state.upper_bound(y), 10);
+        assert_eq!(
+            state.get_checkpoint_for_predicate(predicate!(y >= 0)),
+            Some(0)
+        );
+
+        // The domain can still be used after backtracking past its creation.
+        let _ = state.post(predicate!(y >= 4)).expect("no conflict");
+        state.new_checkpoint();
+        let _ = state.post(predicate!(y <= 4)).expect("no conflict");
+        assert_eq!(state.fixed_value(y), Some(4));
+
+        let _ = state.restore_to(0);
+        assert_eq!(state.lower_bound(y), 4);
+        assert_eq!(state.upper_bound(y), 10);
+    }
+
+    #[test]
+    fn extension_literal_can_be_created_during_search() {
+        let mut state = State::default();
+
+        state.new_checkpoint();
+        let literal = state.new_extension_literal(None);
+        assert_eq!(state.get_literal_value(literal), None);
+
+        let _ = state
+            .post(literal.get_true_predicate())
+            .expect("no conflict");
+        assert_eq!(state.get_literal_value(literal), Some(true));
+
+        let _ = state.restore_to(0);
+        assert_eq!(state.get_literal_value(literal), None);
     }
 }

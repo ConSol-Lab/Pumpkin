@@ -27,6 +27,7 @@ use crate::propagation::PropagatorId;
 use crate::propagation::PropagatorVarId;
 #[cfg(doc)]
 use crate::propagation::ReadDomains;
+use crate::propagators::interval_literals::IntervalLiterals;
 use crate::pumpkin_assert_simple;
 use crate::variables::DomainId;
 use crate::variables::IntegerVariable;
@@ -89,6 +90,7 @@ pub struct PropagationContext<'a> {
     pub(crate) reason_store: &'a mut ReasonStore,
     pub(crate) propagator_id: PropagatorId,
     pub(crate) notification_engine: &'a mut NotificationEngine,
+    pub(crate) interval_literals: &'a mut IntervalLiterals,
     reification_literal: Option<Literal>,
 }
 
@@ -112,6 +114,7 @@ impl<'a> PropagationContext<'a> {
         assignments: &'a mut Assignments,
         reason_store: &'a mut ReasonStore,
         notification_engine: &'a mut NotificationEngine,
+        interval_literals: &'a mut IntervalLiterals,
         propagator_id: PropagatorId,
     ) -> Self {
         PropagationContext {
@@ -120,6 +123,7 @@ impl<'a> PropagationContext<'a> {
             reason_store,
             propagator_id,
             notification_engine,
+            interval_literals,
             reification_literal: None,
         }
     }
@@ -169,6 +173,26 @@ impl<'a> PropagationContext<'a> {
 
         let mut watchers = Watchers::new(propagator_var, self.notification_engine);
         var.unwatch_all(&mut watchers);
+    }
+
+    /// Returns the extension literal `[domain in [lower_bound, upper_bound]]`, creating it if it
+    /// does not exist yet. Requires `lower_bound < upper_bound`.
+    ///
+    /// The literal can be created at any checkpoint and is never removed. Its definition is
+    /// enforced by a dedicated propagator, which should be added to the solver beforehand.
+    pub fn interval_literal(
+        &mut self,
+        domain: DomainId,
+        lower_bound: i32,
+        upper_bound: i32,
+    ) -> Literal {
+        self.interval_literals.get_or_create(
+            domain,
+            lower_bound,
+            upper_bound,
+            self.assignments,
+            self.notification_engine,
+        )
     }
 
     /// Get the [`Predicate`] for a given [`PredicateId`].
@@ -238,6 +262,7 @@ impl<'a> PropagationContext<'a> {
             reason_store: self.reason_store,
             propagator_id: self.propagator_id,
             notification_engine: self.notification_engine,
+            interval_literals: self.interval_literals,
             reification_literal: self.reification_literal,
         }
     }

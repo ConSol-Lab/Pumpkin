@@ -245,6 +245,7 @@ impl TestSolver {
             &mut self.state.assignments,
             &mut self.state.reason_store,
             &mut self.state.notification_engine,
+            &mut self.state.interval_literals,
             propagator,
         );
         self.state.propagators[propagator].propagate(context)
@@ -264,6 +265,7 @@ impl TestSolver {
                     &mut self.state.assignments,
                     &mut self.state.reason_store,
                     &mut self.state.notification_engine,
+                    &mut self.state.interval_literals,
                     propagator,
                 );
                 self.state.propagators[propagator].propagate(context)?;
