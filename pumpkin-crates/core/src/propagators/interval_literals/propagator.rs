@@ -24,15 +24,14 @@ use crate::propagation::PropagatorConstructorContext;
 use crate::propagation::PropagatorSpec;
 use crate::propagation::ReadDomains;
 use crate::propagation::RuntimeCheckers;
-use crate::pumpkin_assert_simple;
 use crate::state::PropagationStatusCP;
 
 declare_inference_label!(pub(crate) IntervalLiteralDefinition);
 
-/// The [`LocalId`] with which the definition with the provided index registers the events on its
-/// interval variable.
-pub(super) fn domain_local_id(index: usize) -> LocalId {
-    LocalId::from(2 * index as u32)
+/// The [`LocalId`] with which the events on the interval variable with the provided slot are
+/// registered; see [`IntervalLiterals::definitions_over`].
+pub(super) fn domain_local_id(slot: usize) -> LocalId {
+    LocalId::from(2 * slot as u32)
 }
 
 /// The [`LocalId`] with which the definition with the provided index registers the events on its
@@ -41,11 +40,21 @@ pub(super) fn literal_local_id(index: usize) -> LocalId {
     LocalId::from(2 * index as u32 + 1)
 }
 
-/// Returns the index of the definition and whether the [`LocalId`] belongs to the interval
-/// variable (rather than the literal) of the definition.
-fn decode_local_id(local_id: LocalId) -> (usize, bool) {
+/// The variable which a [`LocalId`] of the [`IntervalDefinitionPropagator`] refers to.
+enum WatchedVariable {
+    /// The interval variable with the provided slot, which is shared by all definitions over it.
+    Domain { slot: usize },
+    /// The literal of the definition with the provided index.
+    Literal { definition: usize },
+}
+
+fn decode_local_id(local_id: LocalId) -> WatchedVariable {
     let id = local_id.unpack() as usize;
-    (id / 2, id % 2 == 0)
+    if id % 2 == 0 {
+        WatchedVariable::Domain { slot: id / 2 }
+    } else {
+        WatchedVariable::Literal { definition: id / 2 }
+    }
 }
 
 /// Constructor for the [`IntervalDefinitionPropagator`].
@@ -146,31 +155,49 @@ impl Propagator for IntervalDefinitionPropagator {
         local_id: LocalId,
         _: OpaqueDomainEvent,
     ) -> EnqueueDecision {
-        let (index, is_domain_event) = decode_local_id(local_id);
+        match decode_local_id(local_id) {
+            WatchedVariable::Domain { slot } => {
+                // The interval variable is registered once for all definitions over it, so we
+                // determine which of these definitions require propagation.
+                let mut enqueue = false;
+                for &index in context.interval_literals.definitions_over(slot) {
+                    let definition = context.interval_literals.definition(index);
 
-        let definition = context.interval_literals.definition(index);
+                    // If the literal is assigned, then the definition has been (or will be, due to
+                    // the event on the literal) propagated; afterwards, the events on the interval
+                    // variable cannot lead to further propagations.
+                    if context.evaluate_literal(definition.literal).is_some() {
+                        continue;
+                    }
 
-        // If the literal is assigned, then the definition has been (or will be, due to the event
-        // on the literal) propagated; afterwards, the events on the interval variable cannot lead
-        // to further propagations.
-        if is_domain_event && context.evaluate_literal(definition.literal).is_some() {
-            return EnqueueDecision::Skip;
+                    if requires_propagation(context.assignments, definition) {
+                        self.add_to_pending(index);
+                        enqueue = true;
+                    }
+                }
+
+                if enqueue {
+                    EnqueueDecision::Enqueue
+                } else {
+                    EnqueueDecision::Skip
+                }
+            }
+            WatchedVariable::Literal { definition: index } => {
+                let definition = context.interval_literals.definition(index);
+                if !requires_propagation(context.assignments, definition) {
+                    return EnqueueDecision::Skip;
+                }
+
+                self.add_to_pending(index);
+                EnqueueDecision::Enqueue
+            }
         }
-
-        if !requires_propagation(context.assignments, definition) {
-            return EnqueueDecision::Skip;
-        }
-
-        self.add_to_pending(index);
-        EnqueueDecision::Enqueue
     }
 
     fn notify_backtrack(&mut self, _: Domains, local_id: LocalId, _: OpaqueDomainEvent) {
-        let (index, is_domain_event) = decode_local_id(local_id);
-        pumpkin_assert_simple!(
-            !is_domain_event,
-            "only the literal is watched for backtrack events"
-        );
+        let WatchedVariable::Literal { definition: index } = decode_local_id(local_id) else {
+            panic!("only the literals are watched for backtrack events");
+        };
         self.add_to_definitions_queue(index);
     }
 
@@ -548,5 +575,34 @@ mod tests {
             propagator.notify(context, LocalId::from(0), event),
             EnqueueDecision::Enqueue
         );
+    }
+
+    #[test]
+    fn domain_event_only_enqueues_the_definitions_which_require_propagation() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let _ = state.get_propagation_context().interval_literal(x, 3, 6);
+        let _ = state.get_propagation_context().interval_literal(x, 5, 9);
+        state.propagate_to_fixed_point().unwrap();
+        let handle = state.interval_literals.handle().unwrap();
+        let event = OpaqueDomainEvent::from(DomainEvent::UpperBound);
+
+        // The domain lies within [3, 6], which implies the first literal but not the second (the
+        // values 5 and 6 are in both the domain and [5, 9]).
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 3)).unwrap();
+        let _ = state.post(predicate!(x <= 6)).unwrap();
+        let propagator = state.propagators.get_propagator_mut(handle).unwrap();
+        let context = NotificationContext::new(
+            &mut state.trailed_values,
+            &state.assignments,
+            &state.interval_literals,
+        );
+        assert_eq!(
+            propagator.notify(context, LocalId::from(0), event),
+            EnqueueDecision::Enqueue
+        );
+        assert_eq!(propagator.pending, vec![0]);
     }
 }

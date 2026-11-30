@@ -42,6 +42,11 @@ pub(crate) struct IntervalLiterals {
     definitions: Vec<IntervalDefinition>,
     /// Maps the domain of an interval literal to the index of its definition.
     definition_of_literal: HashMap<DomainId, usize>,
+    /// Maps each interval variable to its slot; the interval variable is registered for events
+    /// once, using the slot (rather than once for every definition over it).
+    slot_of_domain: HashMap<DomainId, usize>,
+    /// For every slot, the indices of the definitions over the corresponding interval variable.
+    definitions_per_slot: Vec<Vec<usize>>,
 }
 
 impl IntervalLiterals {
@@ -55,6 +60,11 @@ impl IntervalLiterals {
 
     pub(crate) fn definition(&self, index: usize) -> IntervalDefinition {
         self.definitions[index]
+    }
+
+    /// Returns the indices of the definitions over the interval variable with the provided slot.
+    pub(crate) fn definitions_over(&self, slot: usize) -> &[usize] {
+        &self.definitions_per_slot[slot]
     }
 
     /// Returns the definition of the provided literal domain, if it is an interval literal.
@@ -95,21 +105,37 @@ impl IntervalLiterals {
         let literal = Literal::new(literal_domain);
 
         let index = self.definitions.len();
-        let domain_var = PropagatorVarId {
-            propagator: handle.propagator_id(),
-            variable: domain_local_id(index),
+
+        // The interval variable is only registered for the first definition over it.
+        let slot = match self.slot_of_domain.get(&domain) {
+            Some(&slot) => slot,
+            None => {
+                let slot = self.definitions_per_slot.len();
+                self.definitions_per_slot.push(Vec::new());
+                let _ = self.slot_of_domain.insert(domain, slot);
+
+                let domain_var = PropagatorVarId {
+                    propagator: handle.propagator_id(),
+                    variable: domain_local_id(slot),
+                };
+                // An assignment of the interval variable always coincides with a lower-bound or
+                // upper-bound event, so the definitions do not need to be notified of it
+                // separately.
+                notification_engine.register(
+                    domain,
+                    DomainEvents::BOUNDS.events() | DomainEvent::Removal,
+                    domain_var,
+                );
+
+                slot
+            }
         };
+        self.definitions_per_slot[slot].push(index);
+
         let literal_var = PropagatorVarId {
             propagator: handle.propagator_id(),
             variable: literal_local_id(index),
         };
-        // An assignment of the interval variable always coincides with a lower-bound or
-        // upper-bound event, so the definition does not need to be notified of it separately.
-        notification_engine.register(
-            domain,
-            DomainEvents::BOUNDS.events() | DomainEvent::Removal,
-            domain_var,
-        );
         notification_engine.register(literal_domain, DomainEvents::ASSIGN.events(), literal_var);
         notification_engine.watch_all_backtrack(
             literal_domain,
@@ -193,5 +219,20 @@ mod tests {
         let second = state.get_propagation_context().interval_literal(x, 3, 6);
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn definitions_over_the_same_variable_share_a_slot() {
+        let mut state = State::default();
+        state.add_interval_definition_propagator();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 10, None);
+
+        let _ = state.get_propagation_context().interval_literal(x, 1, 3);
+        let _ = state.get_propagation_context().interval_literal(y, 1, 3);
+        let _ = state.get_propagation_context().interval_literal(x, 5, 8);
+
+        assert_eq!(state.interval_literals.definitions_over(0), &[0, 2]);
+        assert_eq!(state.interval_literals.definitions_over(1), &[1]);
     }
 }
