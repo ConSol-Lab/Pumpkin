@@ -319,33 +319,12 @@ impl PropagationContext<'_> {
     /// value `v` in the range (with the same reason), but it is cheaper: the removed values are
     /// stored as a range, rather than one value at a time.
     ///
-    /// # Reason
-    /// A single reason is stored for the whole range, and it is used to explain every removed
-    /// value. Hence, the reason should imply `[var != v]` for *every* `start <= v <= end`, not just
-    /// for some of them. During conflict analysis, the explanation of `[var != v]` for any value
-    /// `v` in the range is this reason.
-    ///
-    /// # Values outside of the domain
-    /// The range does not need to be within the domain of `var`:
-    /// - Values outside of the bounds of `var` are ignored.
-    /// - Values which have already been removed (holes) are skipped; these keep their original
-    ///   reason.
-    ///
-    /// If none of the values are in the domain, then this method does nothing.
-    ///
-    /// # Trail entries
-    /// If `var` is a domain or an affine view over a domain, then the range is translated to a
-    /// range of the underlying domain, and every maximal run of consecutive values of the
-    /// underlying domain which are removed uses a single trail entry (see the examples below).
-    /// Otherwise (e.g., for constants), the values are removed one by one. All of the trail
-    /// entries share the provided reason.
-    ///
-    /// # Empty domains
-    /// If the domain becomes empty, then the [`EmptyDomainConflict`] error is returned. At that
-    /// point, no-more propagation should happen. The trigger of the conflict is the removal of
-    /// the last value in the domain (i.e., the predicate `[x != v]` where `v` is the largest value
-    /// in the domain of the underlying domain `x`), as is the case when posting a disequality
-    /// predicate which empties the domain.
+    /// # Notes
+    /// - The reason should be valid for *every* removed value.
+    /// - Any values which are already outside of the domain are ignored.
+    /// - For views, the holes are translated and every maximal run of consecutive values of the
+    ///   underlying domain are removed.
+    /// - The trigger of the conflict is removal of the last value in the domain.
     ///
     /// # Examples
     /// Removing a range which contains an existing hole; the range is split into the runs of
