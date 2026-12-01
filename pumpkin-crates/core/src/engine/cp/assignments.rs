@@ -22,9 +22,6 @@ pub struct Assignments {
     domains: KeyedVec<DomainId, IntegerDomain>,
     /// The number of values that have been pruned from the domain.
     pruned_values: u64,
-    /// A buffer for the runs of values which are removed by
-    /// [`Assignments::remove_range_from_domain`], to avoid allocating a new vector every time.
-    runs_buffer: Vec<(i32, i32)>,
 }
 
 impl Default for Assignments {
@@ -34,7 +31,6 @@ impl Default for Assignments {
             bounds: Default::default(),
             domains: Default::default(),
             pruned_values: 0,
-            runs_buffer: Vec::default(),
         };
 
         // As a convention, we allocate a dummy domain_id=0, which represents a 0-1 variable that is
@@ -648,6 +644,7 @@ impl Assignments {
 
         let first = start.max(lower_bound_before);
         let last = end.min(upper_bound_before);
+
         if first > last {
             return self.domains[domain_id].verify_consistency();
         }
@@ -657,17 +654,29 @@ impl Assignments {
         let empties_domain = first == lower_bound_before && last == upper_bound_before;
         let last_of_runs = if empties_domain { last - 1 } else { last };
 
-        // We first determine all of the runs (since the domain cannot be updated while going over
-        // its holes), and then remove them.
-        let mut runs = std::mem::take(&mut self.runs_buffer);
-        runs.clear();
-        self.domains[domain_id].runs_in_domain(first, last_of_runs, &mut runs);
+        let mut removal_took_place = false;
+        let mut from = first;
+        let mut piece_index =
+            self.domains[domain_id].index_of_first_piece_ending_at_or_after(first);
 
-        let removal_took_place = !runs.is_empty();
-        for &(run_start, run_end) in &runs {
+        // Next, we iteratively find the next runs that will be removed by the range.
+        while let Some((run_start, run_end, index_after_run)) =
+            self.domains[domain_id].next_run_in_domain(from, last_of_runs, piece_index)
+        {
             self.remove_run(domain_id, run_start, run_end, reason)?;
+            removal_took_place = true;
+
+            // The removed run is inserted as a piece directly before the piece following the run.
+            pumpkin_assert_moderate!(
+                {
+                    let (piece_start, piece) = self.domains[domain_id].holes[index_after_run];
+                    piece_start == run_start && piece.end == run_end
+                },
+                "the removed run should be stored at the tracked index"
+            );
+            piece_index = index_after_run + 1;
+            from = run_end + 1;
         }
-        self.runs_buffer = runs;
 
         if empties_domain {
             self.remove_run(domain_id, last, last, reason)?;
@@ -1226,6 +1235,16 @@ impl IntegerDomain {
             .partition_point(|&(piece_start, _)| piece_start <= value)
     }
 
+    /// Returns the index (in [`IntegerDomain::holes`]) of the first piece which ends at or after
+    /// `value`; this is the piece containing `value` if there is one, and otherwise the first
+    /// piece which starts after `value` (or `self.holes.len()` if there is none).
+    ///
+    /// For example, with the pieces `[[2, 3], [4, 6], [9, 9]]`, this returns 1 for `value = 5`
+    /// (the piece `[4, 6]` contains it), 2 for `value = 7`, and 3 for `value = 10`.
+    fn index_of_first_piece_ending_at_or_after(&self, value: i32) -> usize {
+        self.holes.partition_point(|&(_, piece)| piece.end < value)
+    }
+
     /// Returns the start and the removed piece which contains `value`, if any.
     fn piece_containing(&self, value: i32) -> Option<(i32, HolePiece)> {
         let index = self.index_of_first_piece_after(value).checked_sub(1)?;
@@ -1373,36 +1392,48 @@ impl IntegerDomain {
         candidate <= last
     }
 
-    /// Adds all maximal runs `[run_start, run_end]` of consecutive values in the domain with
-    /// `from <= run_start` and `run_end <= to` to `runs`, in increasing order.
+    /// Returns the first run `[run_start, run_end]` of consecutive values in the domain within
+    /// `from..=to` (i.e., the values in `from..run_start` are all removed, and `run_end` is either
+    /// `to` or directly followed by a removed value), or `None` if there is no value of `from..=to`
+    /// in the domain.
     ///
-    /// This goes over the removed pieces which overlap with `from..=to` only once (in order of
-    /// their values), rather than looking up the pieces one by one.
-    fn runs_in_domain(&self, from: i32, to: i32, runs: &mut Vec<(i32, i32)>) {
-        // We start from the piece containing `from` (if there is one), since it determines where
-        // the first run starts; otherwise, we start from the first piece after `from`.
-        let index_after_from = self.index_of_first_piece_after(from);
-        let first_piece_index = match self.piece_containing(from) {
-            Some(_) => index_after_from - 1,
-            None => index_after_from,
-        };
-
-        // The start of the current run; the values in `run_start..` are not part of any piece
-        // which we have visited so far.
+    /// Alongside the run, it returns the index of the first piece after the run (or
+    /// `self.holes.len()` if there is none). Removing the run inserts its piece at exactly this
+    /// index, so the next run can be found by calling this method with `from = run_end + 1` and
+    /// `piece_index` set to this index plus one, without looking up the pieces again.
+    ///
+    /// The `piece_index` should be the index of the first piece which ends at or after `from` (see
+    /// [`IntegerDomain::index_of_first_piece_ending_at_or_after`]).
+    ///
+    /// For example, with the domain `[0, 12]` and the pieces `[[2, 3], [4, 6], [9, 9]]`:
+    /// - `next_run_in_domain(2, 10, 0)` skips `[2, 3]` and `[4, 6]`, and returns `(7, 8, 2)`.
+    /// - After removing `[7, 8]`, the pieces are `[[2, 3], [4, 6], [7, 8], [9, 9]]`, and
+    ///   `next_run_in_domain(9, 10, 3)` skips `[9, 9]` and returns `(10, 10, 4)`.
+    fn next_run_in_domain(
+        &self,
+        from: i32,
+        to: i32,
+        mut piece_index: usize,
+    ) -> Option<(i32, i32, usize)> {
+        // The run starts after the (adjacent) pieces which contain `from`.
         let mut run_start = from;
-        for &(piece_start, piece) in self.holes[first_piece_index..]
-            .iter()
-            .take_while(|&&(piece_start, _)| piece_start <= to)
+        while let Some(&(piece_start, piece)) = self.holes.get(piece_index)
+            && piece_start <= run_start
         {
-            if piece_start > run_start {
-                runs.push((run_start, piece_start - 1));
-            }
-            run_start = run_start.max(piece.end + 1);
+            run_start = piece.end + 1;
+            piece_index += 1;
         }
 
-        if run_start <= to {
-            runs.push((run_start, to));
+        if run_start > to {
+            return None;
         }
+
+        // The run ends directly before the next piece, or at `to`.
+        let run_end = self
+            .holes
+            .get(piece_index)
+            .map_or(to, |&(piece_start, _)| to.min(piece_start - 1));
+        Some((run_start, run_end, piece_index))
     }
 
     fn debug_is_valid_upper_bound_domain_update(
