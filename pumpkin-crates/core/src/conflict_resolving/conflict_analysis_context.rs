@@ -176,43 +176,69 @@ impl ConflictAnalysisContext<'_> {
         )
     }
 
-    /// The same as [`ConflictAnalysisContext::get_propagation_reason`], given that
-    /// `trail_position` is the trail position of the provided [`Predicate`]; this avoids looking
-    /// up the trail position again if it is already known.
-    /// Replaces the disequality predicates in `predicates` of which the value was removed when an
-    /// interval predicate was posted by that interval predicate, provided that it was true at
-    /// `max_trail_position`; duplicate interval predicates are removed.
+    /// Replaces disequality predicates in the learned nogood by the interval predicate whose
+    /// posting removed their values, if at least two of them were removed by the same interval
+    /// predicate; this shortens the nogood.
     ///
-    /// Since the interval predicate implies the disequality predicate, `predicates` can be a reason
-    /// for a predicate at `max_trail_position` or a conflict nogood.
-    pub fn replace_values_by_interval_predicates(
-        &self,
-        predicates: &mut Vec<Predicate>,
-        max_trail_position: usize,
-    ) {
-        let mut interval_predicates: Vec<Predicate> = predicates
+    /// A replacement is only made if the interval predicate became true at the same checkpoint as
+    /// the latest of the values it replaces, so that the asserting predicate and the backjump
+    /// checkpoint of the learned nogood remain the same.
+    pub fn replace_values_by_interval_predicates(&self, learned_nogood: &mut Vec<Predicate>) {
+        let mut candidates: Vec<(Predicate, usize)> = learned_nogood
             .iter()
-            .filter(|predicate| predicate.is_interval_predicate())
-            .copied()
+            .enumerate()
+            .filter_map(|(index, predicate)| {
+                self.state
+                    .interval_predicate_removing(*predicate)
+                    .map(|interval_predicate| (interval_predicate, index))
+            })
             .collect();
+        if candidates.len() < 2 {
+            return;
+        }
+        candidates.sort_unstable_by_key(|(interval_predicate, _)| {
+            (
+                interval_predicate.get_domain().id(),
+                interval_predicate.interval_id(),
+            )
+        });
 
-        let mut index = 0;
-        while index < predicates.len() {
-            if let Some(interval_predicate) = self
-                .state
-                .interval_predicate_explaining(predicates[index], max_trail_position)
-            {
-                if interval_predicates.contains(&interval_predicate) {
-                    let _ = predicates.swap_remove(index);
-                    continue;
-                }
-                interval_predicates.push(interval_predicate);
-                predicates[index] = interval_predicate;
+        let mut indices_to_remove = Vec::new();
+        for group in candidates.chunk_by(|first, second| first.0 == second.0) {
+            if group.len() < 2 {
+                continue;
             }
-            index += 1;
+
+            let interval_predicate = group[0].0;
+            let max_checkpoint = group
+                .iter()
+                .map(|(_, index)| {
+                    self.state
+                        .get_checkpoint_for_predicate(learned_nogood[*index])
+                })
+                .max()
+                .expect("the group is not empty");
+            if self.state.get_checkpoint_for_predicate(interval_predicate) != max_checkpoint {
+                continue;
+            }
+
+            if learned_nogood.contains(&interval_predicate) {
+                indices_to_remove.extend(group.iter().map(|(_, index)| *index));
+            } else {
+                learned_nogood[group[0].1] = interval_predicate;
+                indices_to_remove.extend(group[1..].iter().map(|(_, index)| *index));
+            }
+        }
+
+        indices_to_remove.sort_unstable();
+        for index in indices_to_remove.into_iter().rev() {
+            let _ = learned_nogood.swap_remove(index);
         }
     }
 
+    /// The same as [`ConflictAnalysisContext::get_propagation_reason`], given that
+    /// `trail_position` is the trail position of the provided [`Predicate`]; this avoids looking
+    /// up the trail position again if it is already known.
     pub fn get_propagation_reason_at(
         &mut self,
         predicate: Predicate,

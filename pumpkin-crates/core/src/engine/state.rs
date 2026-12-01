@@ -1285,6 +1285,14 @@ impl State {
         predicate: Predicate,
         max_trail_position: usize,
     ) -> Option<Predicate> {
+        let interval_predicate = self.interval_predicate_removing(predicate)?;
+        (self.assignments.get_trail_position(&interval_predicate)? <= max_trail_position)
+            .then_some(interval_predicate)
+    }
+
+    /// If the provided disequality predicate is true because its value was removed when an
+    /// interval predicate was posted, then returns that interval predicate.
+    pub(crate) fn interval_predicate_removing(&self, predicate: Predicate) -> Option<Predicate> {
         if !predicate.is_not_equal_predicate() {
             return None;
         }
@@ -1295,13 +1303,11 @@ impl State {
             return None;
         }
 
-        let interval_predicate = Predicate::new_interval(
+        Some(Predicate::new_interval(
             predicate.get_domain(),
             PredicateType::NotInInterval,
             trail_entry.interval_id?,
-        );
-        (self.assignments.get_trail_position(&interval_predicate)? <= max_trail_position)
-            .then_some(interval_predicate)
+        ))
     }
 
     /// Adds predicates over single values to `reason_buffer` which imply the provided interval

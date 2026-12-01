@@ -165,10 +165,7 @@ impl ResolutionResolver {
     pub(crate) fn learn_nogood(&mut self, context: &mut ConflictAnalysisContext) -> Vec<Predicate> {
         self.clean_up();
 
-        let mut conflict_nogood = context.get_conflict_nogood();
-        // The values which were removed when an interval predicate was posted are replaced by the
-        // interval predicate, which leads to shorter nogoods.
-        context.replace_values_by_interval_predicates(&mut conflict_nogood, usize::MAX);
+        let conflict_nogood = context.get_conflict_nogood();
 
         // Initialise the data structures with the conflict nogood.
         for predicate in conflict_nogood.iter() {
@@ -224,7 +221,6 @@ impl ResolutionResolver {
                     .get_current_nogood(&self.predicate_id_generator),
                 &mut self.reason_buffer,
             );
-            context.replace_values_by_interval_predicates(&mut self.reason_buffer, trail_position);
 
             for i in 0..self.reason_buffer.len() {
                 self.working_nogood.add_predicate_to_conflict_nogood(
@@ -256,6 +252,10 @@ impl ResolutionResolver {
             .collect::<Vec<_>>();
 
         self.minimise_learned_nogood(context, &mut learned_nogood);
+
+        // The values which were removed when the same interval predicate was posted are replaced
+        // by that interval predicate, which leads to shorter nogoods.
+        context.replace_values_by_interval_predicates(&mut learned_nogood);
 
         // Next, we indicate that the predicates in the nogood appeared in the conflict.
         //
