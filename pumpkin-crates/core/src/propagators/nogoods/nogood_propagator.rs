@@ -731,17 +731,13 @@ impl NogoodPropagator {
         domain_description: &mut DomainDescription,
     ) -> Result<(), Conflict> {
         // A nogood with a falsified predicate is satisfied, so nothing can be propagated.
-        if nogood
-            .iter()
-            .any(|&predicate_id| context.is_predicate_id_falsified(predicate_id))
-        {
+        if !domain_description.try_describe(context, nogood, propagated_domain) {
             statistics
                 .extended_propagation_statistics
                 .num_extended_propagation_calls += 1;
             return Ok(());
         }
 
-        domain_description.describe(context, nogood, propagated_domain);
         Self::propagate_domain_description(
             context,
             nogood,
@@ -1483,17 +1479,22 @@ impl DomainDescription {
     }
 
     /// Describes the unassigned predicates of `nogood`, which should all be over `domain`.
-    fn describe(
+    ///
+    /// Returns `false` if a predicate of `nogood` is falsified; the description is then
+    /// incomplete.
+    fn try_describe(
         &mut self,
         context: &mut PropagationContext,
         nogood: &[PredicateId],
         domain: DomainId,
-    ) {
+    ) -> bool {
         self.start(domain);
 
         for predicate_id in nogood.iter().copied() {
-            if context.evaluate_predicate_id(predicate_id).is_some() {
-                continue;
+            match context.evaluate_predicate_id(predicate_id) {
+                Some(true) => continue,
+                Some(false) => return false,
+                None => {}
             }
 
             let predicate = context.get_predicate(predicate_id);
@@ -1505,6 +1506,8 @@ impl DomainDescription {
         }
 
         self.complete();
+
+        true
     }
 
     /// Completes the description by sorting the exceptions and removing duplicates.
