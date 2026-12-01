@@ -1341,8 +1341,8 @@ impl IntegerDomain {
     /// Returns whether any of the values `from..=to` is in the domain.
     ///
     /// The first value within the bounds is in the domain unless it is in a removed piece; in
-    /// that case, we go over the pieces which follow it until we find a gap between two pieces
-    /// (or reach the end of the range). Typically, this only requires a single binary search.
+    /// that case, we go over the adjacent pieces which follow it until we find a gap between two
+    /// pieces (or pass the end of the range). Typically, this only requires a single binary search.
     fn contains_any_in_range(&self, from: i32, to: i32) -> bool {
         let first = from.max(self.lower_bound());
         let last = to.min(self.upper_bound());
@@ -1355,27 +1355,22 @@ impl IntegerDomain {
             return true;
         }
 
-        let index_after_first = self.index_of_first_piece_after(first);
-        let Some(first_piece_index) = index_after_first.checked_sub(1) else {
-            // There is no piece which starts at or before `first`, so `first` is not a hole.
-            return true;
-        };
-
-        // The value after the pieces which we have visited so far; the values before it (and
-        // starting from `first`) are all removed.
-        let mut next_value = first;
-        for &(piece_start, piece) in &self.holes[first_piece_index..] {
-            if piece_start > next_value {
-                // There is a gap before this piece, which contains a value in the domain.
+        // The pieces are sorted and disjoint, so the only piece which can contain `first` is the
+        // last piece which starts at or before it. Starting from that piece, we skip over the
+        // pieces as long as they contain `candidate`, which is the smallest value from `first`
+        // onwards that is not in any of the pieces visited so far; each such piece directly
+        // follows the previous one.
+        let first_piece_to_check = self.index_of_first_piece_after(first).saturating_sub(1);
+        let mut candidate = first;
+        for &(piece_start, piece) in &self.holes[first_piece_to_check..] {
+            let contains_candidate = piece_start <= candidate && candidate <= piece.end;
+            if candidate > last || !contains_candidate {
                 break;
             }
-            next_value = next_value.max(piece.end + 1);
-            if next_value > last {
-                return false;
-            }
+            candidate = piece.end + 1;
         }
 
-        next_value <= last
+        candidate <= last
     }
 
     /// Adds all maximal runs `[run_start, run_end]` of consecutive values in the domain with
