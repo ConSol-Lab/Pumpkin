@@ -1123,12 +1123,12 @@ impl NogoodPropagator {
                     .extended_propagation_statistics
                     .num_variables_propagated += 1;
             }
-            result?;
+            let num_removed_values = result?;
 
             propagated = true;
             statistics
                 .extended_propagation_statistics
-                .num_extended_disequality_propagations += 1;
+                .num_extended_disequality_propagations += num_removed_values;
         }
 
         if propagated {

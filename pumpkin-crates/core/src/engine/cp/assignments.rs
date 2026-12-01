@@ -629,7 +629,7 @@ impl Assignments {
     /// The last trail entry is then the disequality predicate for that value, as when a single
     /// value is removed.
     ///
-    /// Returns whether any value was removed, or [`EmptyDomain`] if the domain became empty.
+    /// Returns the number of removed values, or [`EmptyDomain`] if the domain became empty.
     pub(crate) fn remove_range_from_domain(
         &mut self,
         domain_id: DomainId,
@@ -637,14 +637,14 @@ impl Assignments {
         end: i32,
         reason: Option<ReasonRef>,
         notification_engine: &mut NotificationEngine,
-    ) -> Result<bool, EmptyDomain> {
+    ) -> Result<usize, EmptyDomain> {
         let (lower_bound_before, upper_bound_before) = self.bounds[domain_id];
 
         let first = start.max(lower_bound_before);
         let last = end.min(upper_bound_before);
 
         if first > last {
-            return self.domains[domain_id].verify_consistency();
+            return self.domains[domain_id].verify_consistency().map(|_| 0);
         }
 
         // If all values in the domain are removed, then the upper-bound is removed separately
@@ -652,7 +652,7 @@ impl Assignments {
         let empties_domain = first == lower_bound_before && last == upper_bound_before;
         let end_of_runs = if empties_domain { last - 1 } else { last };
 
-        let mut removal_took_place = false;
+        let mut num_removed_values = 0;
         let mut next_run_from = first;
         let mut piece_index =
             self.domains[domain_id].index_of_first_piece_ending_at_or_after(first);
@@ -661,7 +661,7 @@ impl Assignments {
             self.domains[domain_id].next_run_in_domain(next_run_from, end_of_runs, piece_index)
         {
             self.remove_run(domain_id, run_start, run_end, reason)?;
-            removal_took_place = true;
+            num_removed_values += run_end.abs_diff(run_start) as usize + 1;
 
             // The removed run is inserted as a piece directly before the piece following the run.
             pumpkin_assert_moderate!(
@@ -680,18 +680,18 @@ impl Assignments {
             unreachable!("removing all values from the domain results in an empty domain");
         }
 
-        if removal_took_place {
+        if num_removed_values > 0 {
             notification_engine.event_occurred(
                 lower_bound_before,
                 upper_bound_before,
                 self.domains[domain_id].lower_bound(),
                 self.domains[domain_id].upper_bound(),
-                removal_took_place,
+                true,
                 domain_id,
             );
         }
 
-        Ok(removal_took_place)
+        Ok(num_removed_values)
     }
 
     /// Apply the given [`Predicate`] to the integer domains.
@@ -2586,16 +2586,16 @@ mod tests {
         notification_engine.grow();
 
         assignment.new_checkpoint();
-        let removed = assignment
+        let num_removed_values = assignment
             .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
             .expect("non-empty domain");
-        assert!(removed);
+        assert_eq!(num_removed_values, 3);
         let hole_position = assignment.num_trail_entries() - 1;
 
-        let removed = assignment
+        let num_removed_values = assignment
             .remove_range_from_domain(x, 2, 8, None, &mut notification_engine)
             .expect("non-empty domain");
-        assert!(removed);
+        assert_eq!(num_removed_values, 4);
 
         assert_eq!(
             assignment.get_domain_iterator(x).collect::<Vec<_>>(),
@@ -2690,14 +2690,14 @@ mod tests {
             .expect("non-empty domain");
         let num_trail_entries = assignment.num_trail_entries();
 
-        let removed = assignment
+        let num_removed_values = assignment
             .remove_range_from_domain(x, 4, 6, None, &mut notification_engine)
             .expect("non-empty domain");
-        assert!(!removed);
-        let removed = assignment
+        assert_eq!(num_removed_values, 0);
+        let num_removed_values = assignment
             .remove_range_from_domain(x, 11, 20, None, &mut notification_engine)
             .expect("non-empty domain");
-        assert!(!removed);
+        assert_eq!(num_removed_values, 0);
 
         assert_eq!(assignment.num_trail_entries(), num_trail_entries);
     }

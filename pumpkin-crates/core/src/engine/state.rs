@@ -1307,7 +1307,7 @@ mod tests {
 
         let constraint_tag = state.new_constraint_tag();
         let slot = state.reason_store.new_slot();
-        let removed = state
+        let num_removed_values = state
             .assignments
             .remove_range_from_domain(
                 x,
@@ -1317,7 +1317,7 @@ mod tests {
                 &mut state.notification_engine,
             )
             .expect("non-empty domain");
-        assert!(removed);
+        assert_eq!(num_removed_values, 4);
         let _ = slot.populate(
             PropagatorId::create_from_index(0),
             StoredReason::Eager(
@@ -1356,7 +1356,7 @@ mod tests {
 
         let constraint_tag = state.new_constraint_tag();
         let slot = state.reason_store.new_slot();
-        let removed = state
+        let num_removed_values = state
             .assignments
             .remove_range_from_domain(
                 x,
@@ -1366,7 +1366,7 @@ mod tests {
                 &mut state.notification_engine,
             )
             .expect("non-empty domain");
-        assert!(removed);
+        assert_eq!(num_removed_values, 4);
         let _ = slot.populate(
             PropagatorId::create_from_index(0),
             StoredReason::Eager(
@@ -1403,14 +1403,16 @@ mod tests {
             PropagatorId::create_from_index(0),
         );
         // The values -9..=-3 of -2 * x correspond to the values 2..=4 of x.
-        context
+        let num_removed_values = context
             .remove_range(&x.scaled(-2), -9, -3, (conjunction!(), &inference_code))
             .expect("non-empty domain");
+        assert_eq!(num_removed_values, 3);
         // A constant is not a view over a domain; removing values other than the constant has no
         // effect.
-        context
+        let num_removed_values = context
             .remove_range(&5, 6, 10, (conjunction!(), &inference_code))
             .expect("non-empty domain");
+        assert_eq!(num_removed_values, 0);
 
         assert_eq!(
             state.assignments.get_domain_iterator(x).collect::<Vec<_>>(),

@@ -326,6 +326,8 @@ impl PropagationContext<'_> {
     ///   [`IntegerVariable::range_of_underlying_domain`]).
     /// - If the domain becomes empty, then the removal of its last value triggers the conflict.
     ///
+    /// Returns the number of removed values.
+    ///
     /// # Examples
     /// Removing a range which contains a hole removes the runs of values around the hole:
     /// ```text
@@ -363,7 +365,7 @@ impl PropagationContext<'_> {
         start: i32,
         end: i32,
         reason: impl Into<Reason>,
-    ) -> Result<(), EmptyDomainConflict> {
+    ) -> Result<usize, EmptyDomainConflict> {
         // The trail entries refer to the reason slot, so the slot is reserved before the removal.
         // The reason itself is only stored if a value is removed.
         let reason_slot = self.reason_store.new_slot();
@@ -384,23 +386,26 @@ impl PropagationContext<'_> {
             ),
             // Removing the value of a constant empties its domain, since the disequality predicate
             // is trivially false.
-            RangeOfUnderlyingDomain::Constant(value) => self.assignments.post_predicate(
-                var.disequality_predicate(value),
-                Some(reason_slot.reason_ref()),
-                self.notification_engine,
-            ),
-            RangeOfUnderlyingDomain::Empty => Ok(false),
+            RangeOfUnderlyingDomain::Constant(value) => self
+                .assignments
+                .post_predicate(
+                    var.disequality_predicate(value),
+                    Some(reason_slot.reason_ref()),
+                    self.notification_engine,
+                )
+                .map(usize::from),
+            RangeOfUnderlyingDomain::Empty => Ok(0),
         };
 
         match modification_result {
             // No value was in the domain, so no trail entry refers to the reason slot.
-            Ok(false) => Ok(()),
-            Ok(true) => {
+            Ok(0) => Ok(0),
+            Ok(num_removed_values) => {
                 let _ = reason_slot.populate(
                     self.propagator_id,
                     build_reason(reason, self.reification_literal),
                 );
-                Ok(())
+                Ok(num_removed_values)
             }
             // The domain became empty.
             // The values removed before the last value stay on the trail, since the reason

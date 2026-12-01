@@ -401,7 +401,7 @@ impl CumulativePropagationHandler {
                     upper_bound_removed_time_points,
                     &explanation,
                 ));
-                context.remove_range(
+                let _ = context.remove_range(
                     &propagating_task.start_variable,
                     lower_bound_removed_time_points,
                     upper_bound_removed_time_points,
@@ -451,7 +451,7 @@ impl CumulativePropagationHandler {
                             chunk_end,
                             &explanation,
                         ));
-                        context.remove_range(
+                        let _ = context.remove_range(
                             &propagating_task.start_variable,
                             chunk_start,
                             chunk_end,
