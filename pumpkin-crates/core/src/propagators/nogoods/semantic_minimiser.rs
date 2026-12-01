@@ -54,12 +54,12 @@ impl SemanticMinimiser {
     ) {
         self.accommodate(assignments);
         self.clean_up();
-        self.apply_predicates(nogood);
+        self.apply_predicates(nogood, assignments);
 
-        // Interval predicates are not used for minimisation; they are kept as they are.
+        // The `[x in [a, b]]` predicates are not used for minimisation; they are kept as they are.
         let mut interval_predicates: Vec<Predicate> = nogood
             .iter()
-            .filter(|predicate| predicate.is_interval_predicate())
+            .filter(|predicate| predicate.get_predicate_type() == PredicateType::InInterval)
             .copied()
             .collect();
         interval_predicates.sort_unstable();
@@ -91,10 +91,21 @@ impl SemanticMinimiser {
 }
 
 impl SemanticMinimiser {
-    fn apply_predicates(&mut self, nogood: &Vec<Predicate>) {
+    fn apply_predicates(&mut self, nogood: &Vec<Predicate>, assignments: &Assignments) {
         // Apply the predicates to the domains in a straight-forward way.
         // Later we will take into account the effect of holes on the domain.
         for predicate in nogood {
+            // A `[x not in [a, b]]` predicate is a range of holes.
+            if predicate.get_predicate_type() == PredicateType::NotInInterval {
+                self.present_ids.insert(predicate.get_domain());
+                let (lower_bound, upper_bound) = assignments.interval(*predicate);
+                self.domains[predicate.get_domain()].add_interval(
+                    lower_bound,
+                    upper_bound,
+                    *predicate,
+                );
+                continue;
+            }
             if predicate.is_interval_predicate() {
                 continue;
             }
@@ -147,6 +158,7 @@ impl SemanticMinimiser {
             lower_bound,
             upper_bound,
             holes: HashSet::from_iter(holes.iter().cloned()),
+            intervals: Vec::new(),
             inconsistent: false,
         };
 
@@ -175,6 +187,9 @@ struct SimpleIntegerDomain {
     lower_bound: i32,
     upper_bound: i32,
     holes: HashSet<i32>,
+    /// The `[x not in [a, b]]` predicates, together with their intervals `[a, b]`; the values in
+    /// these intervals are holes.
+    intervals: Vec<(i32, i32, Predicate)>,
     inconsistent: bool,
 }
 
@@ -213,15 +228,50 @@ impl SimpleIntegerDomain {
         }
     }
 
+    fn add_interval(&mut self, lower_bound: i32, upper_bound: i32, predicate: Predicate) {
+        self.intervals.push((lower_bound, upper_bound, predicate));
+    }
+
+    /// Returns the end of the interval of a `[x not in [a, b]]` predicate which contains `value`.
+    fn end_of_interval_containing(&self, value: i32) -> Option<i32> {
+        self.intervals
+            .iter()
+            .filter(|&&(start, end, _)| start <= value && value <= end)
+            .map(|&(_, end, _)| end)
+            .max()
+    }
+
+    /// Returns the start of the interval of a `[x not in [a, b]]` predicate which contains
+    /// `value`.
+    fn start_of_interval_containing(&self, value: i32) -> Option<i32> {
+        self.intervals
+            .iter()
+            .filter(|&&(start, end, _)| start <= value && value <= end)
+            .map(|&(start, _, _)| start)
+            .min()
+    }
+
     fn propagate_holes_on_lower_bound(&mut self) {
-        while self.holes.contains(&self.lower_bound) && self.lower_bound <= self.upper_bound {
-            self.lower_bound += 1;
+        while self.lower_bound <= self.upper_bound {
+            if self.holes.contains(&self.lower_bound) {
+                self.lower_bound += 1;
+            } else if let Some(end) = self.end_of_interval_containing(self.lower_bound) {
+                self.lower_bound = end + 1;
+            } else {
+                break;
+            }
         }
     }
 
     fn propagate_holes_on_upper_bound(&mut self) {
-        while self.holes.contains(&self.upper_bound) && self.lower_bound <= self.upper_bound {
-            self.upper_bound -= 1;
+        while self.lower_bound <= self.upper_bound {
+            if self.holes.contains(&self.upper_bound) {
+                self.upper_bound -= 1;
+            } else if let Some(start) = self.start_of_interval_containing(self.upper_bound) {
+                self.upper_bound = start - 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -238,9 +288,30 @@ impl SimpleIntegerDomain {
         if self.inconsistent {
             return;
         }
-        // Only keep holes that fall within the current bounds.
-        self.holes
-            .retain(|hole| self.lower_bound < *hole && *hole < self.upper_bound);
+        // Only keep holes that fall within the current bounds, and which are not in the interval of
+        // a `[x not in [a, b]]` predicate.
+        let intervals = &self.intervals;
+        self.holes.retain(|hole| {
+            self.lower_bound < *hole
+                && *hole < self.upper_bound
+                && !intervals
+                    .iter()
+                    .any(|&(start, end, _)| start <= *hole && *hole <= end)
+        });
+
+        // Only keep the intervals which lie within the bounds (after propagating the holes on the
+        // bounds, an interval either lies within the bounds or outside of them), and which are not
+        // contained in another interval.
+        self.intervals
+            .retain(|&(start, end, _)| self.lower_bound < start && end < self.upper_bound);
+        self.intervals
+            .sort_unstable_by_key(|&(start, end, _)| (start, cmp::Reverse(end)));
+        let mut largest_end = i32::MIN;
+        self.intervals.retain(|&(_, end, _)| {
+            let is_contained = end <= largest_end;
+            largest_end = largest_end.max(end);
+            !is_contained
+        });
     }
 
     fn add_domain_description_to_vector(
@@ -280,6 +351,8 @@ impl SimpleIntegerDomain {
                 description.push(predicate![domain_id != *hole])
             }
         }
+
+        description.extend(self.intervals.iter().map(|&(_, _, predicate)| predicate));
     }
 }
 
@@ -289,19 +362,60 @@ mod tests {
     use crate::predicate;
 
     #[test]
-    fn interval_predicates_are_kept() {
+    fn interval_predicates_are_minimised() {
         let mut assignments = Assignments::default();
         let x = assignments.grow(0, 10);
         let y = assignments.grow(0, 10);
         let not_in = assignments.not_in_interval_predicate(x, 3, 6);
+        let not_in_inner = assignments.not_in_interval_predicate(x, 4, 5);
         let y_not_in = assignments.not_in_interval_predicate(y, 3, 6);
 
-        let mut nogood = vec![predicate!(x >= 2), not_in, predicate!(x >= 1), y_not_in];
-        SemanticMinimiser::default().minimise_internal(&assignments, &mut nogood);
+        let minimise = |mut nogood: Vec<Predicate>| {
+            SemanticMinimiser::default().minimise_internal(&assignments, &mut nogood);
+            nogood.sort();
+            nogood
+        };
+        let sorted = |mut nogood: Vec<Predicate>| {
+            nogood.sort();
+            nogood
+        };
 
-        nogood.sort();
-        let mut expected = vec![predicate!(x >= 2), not_in, y_not_in];
-        expected.sort();
-        assert_eq!(nogood, expected);
+        // A bound which does not touch the interval does not affect it.
+        assert_eq!(
+            minimise(vec![
+                predicate!(x >= 2),
+                not_in,
+                predicate!(x >= 1),
+                y_not_in
+            ]),
+            sorted(vec![predicate!(x >= 2), not_in, y_not_in])
+        );
+
+        // A bound at the start of the interval is moved past it.
+        assert_eq!(
+            minimise(vec![predicate!(x >= 3), not_in]),
+            vec![predicate!(x >= 7)]
+        );
+        assert_eq!(
+            minimise(vec![predicate!(x <= 6), not_in]),
+            vec![predicate!(x <= 2)]
+        );
+
+        // An interval outside of the bounds is implied by them.
+        assert_eq!(
+            minimise(vec![predicate!(x <= 2), not_in]),
+            vec![predicate!(x <= 2)]
+        );
+
+        // Holes and intervals within the interval are implied by it.
+        assert_eq!(
+            minimise(vec![
+                not_in,
+                predicate!(x != 4),
+                not_in_inner,
+                predicate!(x != 8)
+            ]),
+            sorted(vec![not_in, predicate!(x != 8)])
+        );
     }
 }
