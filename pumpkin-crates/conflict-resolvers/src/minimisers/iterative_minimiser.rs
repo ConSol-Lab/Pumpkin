@@ -57,9 +57,10 @@ struct IterativeDomain {
     /// The interval predicates, together with their intervals.
     ///
     /// A `[x not in [a, b]]` predicate removes the disequality predicates for values in `[a, b]`
-    /// and the interval predicates which it contains, and is removed by bounds which exclude
-    /// `[a, b]`; it is not used to tighten the bounds (e.g., `[x >= a] /\ [x not in [a, b]]` is
-    /// not replaced by `[x >= b + 1]`). A `[x in [a, b]]` predicate is not used for minimisation.
+    /// and the interval predicates which it contains, it is removed by bounds which exclude
+    /// `[a, b]`, and it is merged with a bound within `[a, b]` (e.g., `[x >= a] /\ [x not in [a,
+    /// b]]` is replaced by `[x >= b + 1]`). A `[x in [a, b]]` predicate is not used for
+    /// minimisation.
     interval_predicates: Vec<IntervalPredicate>,
 }
 
@@ -189,6 +190,27 @@ impl IterativeDomain {
             .map(|interval| interval.predicate)
     }
 
+    /// Returns the `[x not in [a, b]]` predicate with `a <= value <= b` which has the largest `b`.
+    fn not_in_interval_with_largest_end_containing(&self, value: i32) -> Option<IntervalPredicate> {
+        self.interval_predicates
+            .iter()
+            .filter(|interval| interval.excludes(value))
+            .max_by_key(|interval| interval.upper_bound)
+            .copied()
+    }
+
+    /// Returns the `[x not in [a, b]]` predicate with `a <= value <= b` which has the smallest `a`.
+    fn not_in_interval_with_smallest_start_containing(
+        &self,
+        value: i32,
+    ) -> Option<IntervalPredicate> {
+        self.interval_predicates
+            .iter()
+            .filter(|interval| interval.excludes(value))
+            .min_by_key(|interval| interval.lower_bound)
+            .copied()
+    }
+
     /// Returns whether `value` is excluded by a `[x not in [a, b]]` predicate.
     fn is_excluded_by_interval(&self, value: i32) -> bool {
         self.interval_predicates
@@ -248,6 +270,9 @@ create_statistics_struct!(IterativeMinimiserStatistics {
     num_removed_by_fixed_domain: usize,
     /// The number of predicates removed because an equality was created.
     num_removed_by_creating_equality: usize,
+    /// The number of times that a bound and a `[x not in [a, b]]` predicate could be merged into
+    /// a bound (e.g., `[x >= a] /\ [x not in [a, b]]` into `[x >= b + 1]`).
+    num_bounds_merged_with_interval: usize,
 });
 
 /// The result of processing a predicate, indicating its redundancy.
@@ -550,6 +575,23 @@ impl IterativeMinimiser {
                             new_predicate: predicate!(domain > predicate.get_right_hand_side()),
                             removed: to_remove,
                         }
+                    } else if let Some(interval) = entry
+                        .not_in_interval_with_largest_end_containing(
+                            predicate.get_right_hand_side(),
+                        )
+                    {
+                        // [x >= v], [x not in [a, b]] => [x >= b + 1] where a <= v <= b
+                        self.statistics.num_bounds_merged_with_interval += 1;
+                        let to_remove = entry.lower_bound_and_not_equals_below(
+                            domain,
+                            predicate.get_right_hand_side(),
+                        );
+
+                        ProcessingResult::PossiblyReplacedWithNew {
+                            potentially_removed: interval.predicate,
+                            new_predicate: predicate!(domain >= interval.upper_bound + 1),
+                            removed: to_remove,
+                        }
                     } else {
                         // [x >= v], [x >= v'] => [x >= v'] if v' > v
                         let to_remove = entry.lower_bound_and_not_equals_below(
@@ -602,6 +644,23 @@ impl IterativeMinimiser {
                                 domain != predicate.get_right_hand_side()
                             ),
                             new_predicate: predicate!(domain < predicate.get_right_hand_side()),
+                            removed: to_remove,
+                        }
+                    } else if let Some(interval) = entry
+                        .not_in_interval_with_smallest_start_containing(
+                            predicate.get_right_hand_side(),
+                        )
+                    {
+                        // [x <= v], [x not in [a, b]] => [x <= a - 1] where a <= v <= b
+                        self.statistics.num_bounds_merged_with_interval += 1;
+                        let to_remove = entry.upper_bound_and_not_equals_above(
+                            domain,
+                            predicate.get_right_hand_side(),
+                        );
+
+                        ProcessingResult::PossiblyReplacedWithNew {
+                            potentially_removed: interval.predicate,
+                            new_predicate: predicate!(domain <= interval.lower_bound - 1),
                             removed: to_remove,
                         }
                     } else {
@@ -735,6 +794,38 @@ impl IterativeMinimiser {
                     && interval.upper_bound <= interval_upper_bound
             }))
             .collect();
+
+        // If a bound lies within the interval, then the bound is moved past the interval; note that
+        // `removed` is removed regardless of whether the replacement takes place, so it only
+        // contains the predicates implied by the interval predicate itself (the other predicates
+        // implied by the new bound are removed when it is added).
+        //
+        // [x >= v], [x not in [a, b]] => [x >= b + 1] where a <= v <= b
+        if let Some(lower_bound_predicate) = entry
+            .lower_bound
+            .filter(|predicate| predicate.is_lower_bound_predicate())
+            .filter(|_| interval_lower_bound <= lower_bound && lower_bound <= interval_upper_bound)
+        {
+            self.statistics.num_bounds_merged_with_interval += 1;
+            return ProcessingResult::PossiblyReplacedWithNew {
+                potentially_removed: lower_bound_predicate,
+                new_predicate: predicate!(domain >= interval_upper_bound + 1),
+                removed,
+            };
+        }
+        // [x <= v], [x not in [a, b]] => [x <= a - 1] where a <= v <= b
+        if let Some(upper_bound_predicate) = entry
+            .upper_bound
+            .filter(|predicate| predicate.is_upper_bound_predicate())
+            .filter(|_| interval_lower_bound <= upper_bound && upper_bound <= interval_upper_bound)
+        {
+            self.statistics.num_bounds_merged_with_interval += 1;
+            return ProcessingResult::PossiblyReplacedWithNew {
+                potentially_removed: upper_bound_predicate,
+                new_predicate: predicate!(domain <= interval_lower_bound - 1),
+                removed,
+            };
+        }
 
         if removed.is_empty() {
             self.statistics.num_non_redundant += 1;
