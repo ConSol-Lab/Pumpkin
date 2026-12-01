@@ -10,6 +10,7 @@ use crate::engine::variables::DomainId;
 use crate::predicate;
 use crate::pumpkin_assert_eq_moderate;
 use crate::pumpkin_assert_eq_simple;
+use crate::pumpkin_assert_extreme;
 use crate::pumpkin_assert_moderate;
 use crate::pumpkin_assert_simple;
 use crate::variables::IntegerVariable;
@@ -1356,7 +1357,7 @@ impl ConstraintProgrammingTrailEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PairDecisionLevelTrailPosition {
     checkpoint: usize,
     trail_position: usize,
@@ -1369,6 +1370,17 @@ struct HolePiece {
     /// The last value of the removed piece (inclusive).
     end: i32,
     update_info: PairDecisionLevelTrailPosition,
+}
+
+/// A maximal run of consecutive removed values `[start, end]` (both inclusive), consisting of one
+/// or more adjacent pieces of [`IntegerDomain::holes`]; the start of the run is the key in
+/// [`IntegerDomain::runs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RemovedRun {
+    /// The last value of the run (inclusive).
+    end: i32,
+    /// The decision level and trail position of the latest removal of the pieces in the run.
+    latest: PairDecisionLevelTrailPosition,
 }
 
 #[derive(Clone, Debug)]
@@ -1391,6 +1403,11 @@ struct HoleUpdateInfo {
 
     triggered_lower_bound_update: bool,
     triggered_upper_bound_update: bool,
+
+    /// The runs (see [`IntegerDomain::runs`]) directly before and after the removed piece which
+    /// were merged with it; they are restored when the removal is undone.
+    merged_left_run: Option<(i32, RemovedRun)>,
+    merged_right_run: Option<(i32, RemovedRun)>,
 }
 
 /// This is the CP representation of a domain. It stores the bounds alongside holes in the domain.
@@ -1417,6 +1434,13 @@ struct IntegerDomain {
     /// The entries are sorted by their first value, such that the piece containing a value can be
     /// found using binary search.
     holes: Vec<(i32, HolePiece)>,
+    /// The maximal runs of consecutive removed values in [`IntegerDomain::holes`] (i.e., adjacent
+    /// pieces are merged), sorted by their first value, together with the latest removal of the
+    /// pieces in each run.
+    ///
+    /// The value after a run is never in a piece, so the first value after a value in a piece
+    /// which is not in a piece is found using a single binary search.
+    runs: Vec<(i32, RemovedRun)>,
     // Records the trail entry at which all of the root bounds are true
     initial_bounds_below_trail: usize,
     /// The holes that exist in the input problem.
@@ -1452,6 +1476,7 @@ impl IntegerDomain {
             upper_bound_updates,
             hole_updates: vec![],
             holes: Default::default(),
+            runs: Default::default(),
             initial_bounds_below_trail: std::cmp::max(lower_bound_position, upper_bound_position),
         }
     }
@@ -1552,6 +1577,53 @@ impl IntegerDomain {
             .partition_point(|&(piece_start, _)| piece_start <= value)
     }
 
+    /// Returns the start and the run of removed values which contains `value`, if any.
+    fn run_containing(&self, value: i32) -> Option<(i32, RemovedRun)> {
+        let index = self
+            .runs
+            .partition_point(|&(run_start, _)| run_start <= value)
+            .checked_sub(1)?;
+        let (run_start, run) = self.runs[index];
+        (value <= run.end).then_some((run_start, run))
+    }
+
+    /// Returns the latest removal of the pieces which overlap with `from..=to`, all of which
+    /// should be removed.
+    fn latest_removal_of_pieces(&self, from: i32, to: i32) -> PairDecisionLevelTrailPosition {
+        let first_index = self.index_of_first_piece_after(from).saturating_sub(1);
+        self.holes[first_index..]
+            .iter()
+            .take_while(|&&(piece_start, _)| piece_start <= to)
+            .filter(|&&(_, piece)| piece.end >= from)
+            .map(|&(_, piece)| piece.update_info)
+            .max_by_key(|info| info.trail_position)
+            .expect("the values should be removed")
+    }
+
+    /// Returns whether [`IntegerDomain::runs`] consists of exactly the maximal runs of the pieces
+    /// in [`IntegerDomain::holes`], with their latest removals.
+    fn runs_match_pieces(&self) -> bool {
+        let mut runs: Vec<(i32, RemovedRun)> = vec![];
+        for &(piece_start, piece) in &self.holes {
+            match runs.last_mut() {
+                Some((_, run)) if run.end + 1 == piece_start => {
+                    run.end = piece.end;
+                    if piece.update_info.trail_position > run.latest.trail_position {
+                        run.latest = piece.update_info;
+                    }
+                }
+                _ => runs.push((
+                    piece_start,
+                    RemovedRun {
+                        end: piece.end,
+                        latest: piece.update_info,
+                    },
+                )),
+            }
+        }
+        runs == self.runs
+    }
+
     /// Returns the start and the removed piece which contains `value`, if any.
     fn piece_containing(&self, value: i32) -> Option<(i32, HolePiece)> {
         let index = self.index_of_first_piece_after(value).checked_sub(1)?;
@@ -1577,17 +1649,29 @@ impl IntegerDomain {
 
         let mut value = from;
         while value <= to {
-            if let Some(piece) = self.hole_containing(value) {
-                update_latest(piece.update_info);
-                value = piece.end + 1;
+            if let Some((run_start, run)) = self.run_containing(value) {
+                // If the whole run lies within the range, then its latest removal is known;
+                // otherwise, the pieces of the run within the range are considered.
+                if run_start == value && run.end <= to {
+                    update_latest(run.latest);
+                } else {
+                    update_latest(self.latest_removal_of_pieces(value, run.end.min(to)));
+                }
+                value = run.end.saturating_add(1);
+                if run.end >= to {
+                    break;
+                }
                 continue;
             }
 
             // The values `value..=gap_end` are not in a hole piece.
             let gap_end = self
-                .holes
-                .get(self.index_of_first_piece_after(value))
-                .map_or(to, |&(next_piece_start, _)| to.min(next_piece_start - 1));
+                .runs
+                .get(
+                    self.runs
+                        .partition_point(|&(run_start, _)| run_start <= value),
+                )
+                .map_or(to, |&(next_run_start, _)| to.min(next_run_start - 1));
 
             if gap_end < self.lower_bound() {
                 update_latest(self.get_update_info(&predicate!(self.id >= gap_end + 1))?);
@@ -1606,14 +1690,10 @@ impl IntegerDomain {
     /// Returns the smallest value in `from..=to` which is not in a piece of removed values, if
     /// any; note that such a value is not necessarily in the domain (it can be out of bounds).
     fn first_value_not_in_piece(&self, from: i32, to: i32) -> Option<i32> {
-        let mut value = from;
-        while value <= to {
-            match self.hole_containing(value) {
-                Some(piece) => value = piece.end + 1,
-                None => return Some(value),
-            }
-        }
-        None
+        let value = self
+            .run_containing(from)
+            .map_or(from, |(_, run)| run.end.saturating_add(1));
+        (from <= to && value <= to).then_some(value)
     }
 
     /// Returns the removed piece which contains `value`, if any.
@@ -1683,6 +1763,8 @@ impl IntegerDomain {
             checkpoint,
             triggered_lower_bound_update: false,
             triggered_upper_bound_update: false,
+            merged_left_run: None,
+            merged_right_run: None,
         });
         // Note that it is important to remove the hole now,
         // because the later if statements may use the holes.
@@ -1702,6 +1784,7 @@ impl IntegerDomain {
                 },
             ),
         );
+        self.add_piece_to_runs(start, end, checkpoint, trail_position);
 
         // Check if removing the values triggers a lower bound update.
         if self.lower_bound() == start {
@@ -1721,6 +1804,84 @@ impl IntegerDomain {
         }
     }
 
+    /// Adds the piece `start..=end`, which was removed at `trail_position`, to
+    /// [`IntegerDomain::runs`], merging it with the adjacent runs; these are recorded in the last
+    /// entry of [`IntegerDomain::hole_updates`] so that they can be restored.
+    fn add_piece_to_runs(
+        &mut self,
+        start: i32,
+        end: i32,
+        checkpoint: usize,
+        trail_position: usize,
+    ) {
+        let index = self
+            .runs
+            .partition_point(|&(run_start, _)| run_start < start);
+        let left = index
+            .checked_sub(1)
+            .map(|left_index| self.runs[left_index])
+            .filter(|&(_, run)| run.end + 1 == start);
+        let right = self
+            .runs
+            .get(index)
+            .copied()
+            .filter(|&(run_start, _)| run_start == end + 1);
+
+        // The piece is the latest removal, so it is the latest removal of the merged run.
+        pumpkin_assert_moderate!(
+            left.iter()
+                .chain(right.iter())
+                .all(|(_, run)| run.latest.trail_position < trail_position)
+        );
+        let merged = (
+            left.map_or(start, |(left_start, _)| left_start),
+            RemovedRun {
+                end: right.map_or(end, |(_, run)| run.end),
+                latest: PairDecisionLevelTrailPosition {
+                    checkpoint,
+                    trail_position,
+                },
+            },
+        );
+        match (left.is_some(), right.is_some()) {
+            (true, true) => {
+                self.runs[index - 1] = merged;
+                let _ = self.runs.remove(index);
+            }
+            (true, false) => self.runs[index - 1] = merged,
+            (false, true) => self.runs[index] = merged,
+            (false, false) => self.runs.insert(index, merged),
+        }
+
+        let hole_update = self
+            .hole_updates
+            .last_mut()
+            .expect("the removal of the piece is recorded");
+        hole_update.merged_left_run = left;
+        hole_update.merged_right_run = right;
+        pumpkin_assert_extreme!(self.runs_match_pieces());
+    }
+
+    /// Undoes [`IntegerDomain::add_piece_to_runs`] for the piece of the provided removal.
+    fn remove_piece_from_runs(&mut self, hole_update: &HoleUpdateInfo) {
+        let index = self
+            .runs
+            .partition_point(|&(run_start, _)| run_start <= hole_update.start)
+            - 1;
+        match (hole_update.merged_left_run, hole_update.merged_right_run) {
+            (Some(left), Some(right)) => {
+                self.runs[index] = left;
+                self.runs.insert(index + 1, right);
+            }
+            (Some(left), None) => self.runs[index] = left,
+            (None, Some(right)) => self.runs[index] = right,
+            (None, None) => {
+                let _ = self.runs.remove(index);
+            }
+        }
+        pumpkin_assert_extreme!(self.runs_match_pieces());
+    }
+
     /// Returns whether any of the values `from..=to` is in the domain.
     ///
     /// The first value within the bounds is in the domain unless it is in a removed piece; in
@@ -1734,27 +1895,11 @@ impl IntegerDomain {
             return None;
         }
 
-        let index_after_first = self.index_of_first_piece_after(first);
-        let Some(first_piece_index) = index_after_first.checked_sub(1) else {
-            // There is no piece which starts at or before `first`, so `first` is not a hole.
-            return Some(first);
-        };
-
-        // The value after the pieces which we have visited so far; the values before it (and
-        // starting from `first`) are all removed.
-        let mut next_value = first;
-        for &(piece_start, piece) in &self.holes[first_piece_index..] {
-            if piece_start > next_value {
-                // There is a gap before this piece, which contains a value in the domain.
-                break;
-            }
-            next_value = next_value.max(piece.end + 1);
-            if next_value > last {
-                return None;
-            }
-        }
-
-        (next_value <= last).then_some(next_value)
+        // The value after a run of removed values is not removed (unless it is out of bounds).
+        let value = self
+            .run_containing(first)
+            .map_or(first, |(_, run)| run.end.saturating_add(1));
+        (value <= last).then_some(value)
     }
 
     /// Adds all maximal runs `[run_start, run_end]` of consecutive values in the domain with
@@ -1823,10 +1968,10 @@ impl IntegerDomain {
     }
 
     fn update_upper_bound_with_respect_to_holes(&mut self) {
-        // Jump over the removed pieces which contain the upper bound; note that pieces can be
-        // adjacent, so this may jump over several pieces.
-        while self.lower_bound() <= self.upper_bound()
-            && let Some((start, _)) = self.piece_containing(self.upper_bound())
+        // Jump over the run of removed values which contains the upper bound; the value before a
+        // run is not removed.
+        if self.lower_bound() <= self.upper_bound()
+            && let Some((start, _)) = self.run_containing(self.upper_bound())
         {
             self.upper_bound_updates.last_mut().unwrap().bound = start - 1;
         }
@@ -1867,12 +2012,12 @@ impl IntegerDomain {
     }
 
     fn update_lower_bound_with_respect_to_holes(&mut self) {
-        // Jump over the removed pieces which contain the lower bound; note that pieces can be
-        // adjacent, so this may jump over several pieces.
-        while self.lower_bound() <= self.upper_bound()
-            && let Some(piece) = self.hole_containing(self.lower_bound())
+        // Jump over the run of removed values which contains the lower bound; the value after a
+        // run is not removed.
+        if self.lower_bound() <= self.upper_bound()
+            && let Some((_, run)) = self.run_containing(self.lower_bound())
         {
-            self.lower_bound_updates.last_mut().unwrap().bound = piece.end + 1;
+            self.lower_bound_updates.last_mut().unwrap().bound = run.end + 1;
         }
     }
 
@@ -1933,6 +2078,7 @@ impl IntegerDomain {
                 pumpkin_assert_moderate!(
                     removed_start == hole_update.start && removed_piece.end == hole_update.end
                 );
+                self.remove_piece_from_runs(&hole_update);
 
                 if hole_update.triggered_lower_bound_update {
                     let _ = self.lower_bound_updates.pop();
@@ -3401,5 +3547,46 @@ mod tests {
         assert_eq!(assignment.first_value_in_range(x, 8, 10), Some(9));
         assert_eq!(assignment.first_value_in_range(x, -5, 1), Some(0));
         assert_eq!(assignment.first_value_in_range(x, 2, 6), None);
+    }
+
+    /// Adjacent pieces removed in any order form one run, which is split again when the removals
+    /// are undone; the latest removal of a run determines when an interval predicate over the
+    /// whole run became true.
+    #[test]
+    fn adjacent_removed_pieces_form_runs_which_are_restored_when_backtracking() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignment = Assignments::default();
+        let x = assignment.grow(0, 30);
+        notification_engine.grow();
+        let not_in = assignment.not_in_interval_predicate(x, 10, 24);
+
+        // The pieces [10, 14] and [20, 24] are removed first, then [15, 19] merges them.
+        for (start, end) in [(10, 14), (20, 24), (15, 19)] {
+            assignment.new_checkpoint();
+            let _ = assignment
+                .remove_range_from_domain(x, start, end, None, &mut notification_engine)
+                .expect("non-empty domain");
+            assert!(assignment.domains[x].runs_match_pieces());
+        }
+        let last_removal = assignment.num_trail_entries() - 1;
+        assert_eq!(assignment.domains[x].runs.len(), 1);
+        assert_eq!(assignment.first_value_in_range(x, 10, 30), Some(25));
+        assert_eq!(assignment.first_value_in_range(x, 10, 24), None);
+        assert_eq!(assignment.get_trail_position(&not_in), Some(last_removal));
+
+        // Removing the value before the run lets the lower-bound jump over the whole run.
+        assignment.new_checkpoint();
+        let _ = assignment
+            .post_predicate(predicate!(x >= 10), None, &mut notification_engine)
+            .expect("non-empty domain");
+        assert_eq!(assignment.get_lower_bound(x), 25);
+
+        for checkpoint in (0..4).rev() {
+            let _ = assignment.synchronise(checkpoint, &mut notification_engine);
+            assert!(assignment.domains[x].runs_match_pieces());
+        }
+        assert_eq!(assignment.get_lower_bound(x), 0);
+        assert!(assignment.domains[x].runs.is_empty());
+        assert_eq!(assignment.first_value_in_range(x, 10, 24), Some(10));
     }
 }
