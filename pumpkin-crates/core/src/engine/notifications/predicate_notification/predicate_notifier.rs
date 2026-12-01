@@ -46,9 +46,27 @@ pub(crate) struct PredicateNotifier {
     ///
     /// The [`PredicateTracker`]s track predicates over single values, so interval predicates are
     /// tracked separately: after every update of a domain, the tracked interval predicates over it
-    /// of which the value is not known yet are evaluated (see
-    /// [`PredicateNotifier::update_interval_predicates`]).
-    interval_predicates: KeyedVec<DomainId, Vec<PredicateId>>,
+    /// are evaluated (see [`PredicateNotifier::update_interval_predicates`]).
+    interval_predicates: KeyedVec<DomainId, Vec<IntervalPredicateWatcher>>,
+    /// The round of notifications (see [`PredicateNotifier::start_notification_round`]) in which
+    /// the interval predicates over each [`DomainId`] were last updated; a domain can have
+    /// multiple events in one round, but its interval predicates only need to be updated once.
+    interval_predicates_updated_in_round: KeyedVec<DomainId, u64>,
+    /// The current round of notifications.
+    notification_round: u64,
+}
+
+/// A tracked interval predicate, together with a value which is used to determine cheaply that it
+/// cannot have become true.
+#[derive(Debug, Clone, Copy)]
+struct IntervalPredicateWatcher {
+    predicate_id: PredicateId,
+    /// For `[x not in [a, b]]`, a value in `[a, b]` which was in the domain of `x` when it was
+    /// last checked; as long as it is in the domain, the predicate is not true. Since values are
+    /// only added back to the domain when backtracking, the value does not need to be restored.
+    ///
+    /// For `[x in [a, b]]`, this is [`None`] and the predicate is always evaluated.
+    value_in_domain: Option<i32>,
 }
 
 impl PredicateNotifier {
@@ -129,18 +147,53 @@ impl PredicateNotifier {
         }
     }
 
+    /// Indicates that a new round of notifications starts, in which each domain with events is
+    /// passed to [`PredicateNotifier::on_update`] once per event.
+    pub(crate) fn start_notification_round(&mut self) {
+        self.notification_round += 1;
+    }
+
     /// Evaluates the tracked interval predicates over the provided domain of which the value is
     /// not known yet; the ones which have become true are stored for notification.
     fn update_interval_predicates(&mut self, assignments: &Assignments, domain: DomainId) {
-        let Some(interval_predicates) = self.interval_predicates.get(domain) else {
+        let Some(watchers) = self.interval_predicates.get_mut(domain) else {
             return;
         };
+        if self.interval_predicates_updated_in_round[domain] == self.notification_round {
+            return;
+        }
+        self.interval_predicates_updated_in_round[domain] = self.notification_round;
 
-        for &predicate_id in interval_predicates {
-            // This stores the value of the predicate if it is known now (and does nothing if its
-            // value was already known).
+        for watcher in watchers.iter_mut() {
+            // A predicate of which the value is known does not change until backtracking (which
+            // resets its value to unknown).
+            if !self
+                .predicate_id_assignments
+                .is_unknown(watcher.predicate_id)
+            {
+                continue;
+            }
+
+            if let Some(value) = watcher.value_in_domain {
+                if assignments.is_value_in_domain(domain, value) {
+                    continue;
+                }
+
+                // The value was removed, so we look for another value of the interval in the
+                // domain; only if there is none has the predicate become true.
+                let predicate = self.predicate_to_id.get_predicate(watcher.predicate_id);
+                let (lower_bound, upper_bound) = assignments.interval(predicate);
+                if let Some(value) =
+                    assignments.first_value_in_range(domain, lower_bound, upper_bound)
+                {
+                    watcher.value_in_domain = Some(value);
+                    continue;
+                }
+            }
+
+            // This stores the value of the predicate if it is known now.
             let _ = self.predicate_id_assignments.evaluate(
-                predicate_id,
+                watcher.predicate_id,
                 assignments,
                 &self.predicate_to_id,
             );
@@ -163,9 +216,23 @@ impl PredicateNotifier {
         let predicate = self.predicate_to_id.get_predicate(id);
 
         if predicate.is_interval_predicate() {
+            let value_in_domain = (predicate.get_predicate_type() == PredicateType::NotInInterval)
+                .then(|| {
+                    // If no value of the interval is in the domain, then any value of the interval
+                    // indicates that the predicate should be evaluated.
+                    let (lower_bound, upper_bound) = assignments.interval(predicate);
+                    assignments
+                        .first_value_in_range(predicate.get_domain(), lower_bound, upper_bound)
+                        .unwrap_or(lower_bound)
+                });
             self.interval_predicates
                 .accomodate(predicate.get_domain(), Vec::new());
-            self.interval_predicates[predicate.get_domain()].push(id);
+            self.interval_predicates_updated_in_round
+                .accomodate(predicate.get_domain(), u64::MAX);
+            self.interval_predicates[predicate.get_domain()].push(IntervalPredicateWatcher {
+                predicate_id: id,
+                value_in_domain,
+            });
             return;
         }
 
@@ -220,12 +287,14 @@ mod tests {
                 .post_predicate(predicate!(x != value), None, &mut notification_engine)
                 .expect("non-empty domain");
         }
+        notifier.start_notification_round();
         notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
         assert_eq!(notifier.drain_satisfied_predicates().count(), 0);
 
         let _ = assignments
             .post_predicate(predicate!(x != 6), None, &mut notification_engine)
             .expect("non-empty domain");
+        notifier.start_notification_round();
         notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
         assert_eq!(
             notifier.drain_satisfied_predicates().collect::<Vec<_>>(),
@@ -236,6 +305,7 @@ mod tests {
         let _ = assignments
             .post_predicate(predicate!(x != 8), None, &mut notification_engine)
             .expect("non-empty domain");
+        notifier.start_notification_round();
         notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
         assert_eq!(notifier.drain_satisfied_predicates().count(), 0);
 
@@ -252,6 +322,7 @@ mod tests {
         let _ = assignments
             .post_predicate(predicate!(x <= 5), None, &mut notification_engine)
             .expect("non-empty domain");
+        notifier.start_notification_round();
         notifier.on_update(
             &mut trailed_values,
             &assignments,

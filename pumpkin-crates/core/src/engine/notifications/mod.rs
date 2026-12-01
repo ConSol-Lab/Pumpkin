@@ -314,6 +314,7 @@ impl NotificationEngine {
         // on self
         let mut events = std::mem::take(&mut self.events);
 
+        self.predicate_notifier.start_notification_round();
         for (event, domain) in events.drain() {
             // First we notify the predicate_notifier that a domain has been updated
             self.predicate_notifier
@@ -462,6 +463,7 @@ impl NotificationEngine {
         propagator_queue: &mut PropagatorQueue,
     ) {
         // Collect so that we can pass the assignments to the methods within the loop
+        self.predicate_notifier.start_notification_round();
         for (event, domain) in self.events.drain().collect::<Vec<_>>() {
             // First we notify the predicate_notifier that a domain has been updated
             self.predicate_notifier

@@ -468,7 +468,20 @@ impl Assignments {
     /// Returns whether any of the values `start..=end` (both inclusive) is in the domain of
     /// `domain_id`.
     pub(crate) fn contains_any_in_range(&self, domain_id: DomainId, start: i32, end: i32) -> bool {
-        self.domains[domain_id].contains_any_in_range(start, end)
+        self.domains[domain_id]
+            .first_value_in_range(start, end)
+            .is_some()
+    }
+
+    /// Returns the smallest value in `[start, end]` which is in the domain of `domain_id`, if
+    /// there is one.
+    pub(crate) fn first_value_in_range(
+        &self,
+        domain_id: DomainId,
+        start: i32,
+        end: i32,
+    ) -> Option<i32> {
+        self.domains[domain_id].first_value_in_range(start, end)
     }
 
     pub(crate) fn is_value_in_domain_at_trail_position(
@@ -1600,17 +1613,18 @@ impl IntegerDomain {
     /// The first value within the bounds is in the domain unless it is in a removed piece; in
     /// that case, we go over the pieces which follow it until we find a gap between two pieces
     /// (or reach the end of the range). Typically, this only requires a single binary search.
-    fn contains_any_in_range(&self, from: i32, to: i32) -> bool {
+    /// Returns the smallest value in `[from, to]` which is in the domain, if there is one.
+    fn first_value_in_range(&self, from: i32, to: i32) -> Option<i32> {
         let first = from.max(self.lower_bound());
         let last = to.min(self.upper_bound());
         if first > last {
-            return false;
+            return None;
         }
 
         let index_after_first = self.index_of_first_piece_after(first);
         let Some(first_piece_index) = index_after_first.checked_sub(1) else {
             // There is no piece which starts at or before `first`, so `first` is not a hole.
-            return true;
+            return Some(first);
         };
 
         // The value after the pieces which we have visited so far; the values before it (and
@@ -1623,11 +1637,11 @@ impl IntegerDomain {
             }
             next_value = next_value.max(piece.end + 1);
             if next_value > last {
-                return false;
+                return None;
             }
         }
 
-        next_value <= last
+        (next_value <= last).then_some(next_value)
     }
 
     /// Adds all maximal runs `[run_start, run_end]` of consecutive values in the domain with
@@ -3268,5 +3282,11 @@ mod tests {
         assert!(!assignment.contains_any_in_range(x, 8, 8));
         assert!(assignment.contains_any_in_range(x, -5, 1));
         assert!(!assignment.contains_any_in_range(x, 11, 20));
+
+        assert_eq!(assignment.first_value_in_range(x, 2, 7), Some(7));
+        assert_eq!(assignment.first_value_in_range(x, 3, 10), Some(7));
+        assert_eq!(assignment.first_value_in_range(x, 8, 10), Some(9));
+        assert_eq!(assignment.first_value_in_range(x, -5, 1), Some(0));
+        assert_eq!(assignment.first_value_in_range(x, 2, 6), None);
     }
 }
