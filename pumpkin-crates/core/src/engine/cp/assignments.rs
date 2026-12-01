@@ -94,7 +94,6 @@ impl Assignments {
     ///
     /// - `[x not in [a, b]]` is rewritten to `[x != v]` for all `v` in `[a, b]`
     /// - `[x in [a, b]]` is rewritten to `[x >= a] /\ [x <= b]`
-    #[allow(unused, reason = "Used when checking propagations")]
     pub(crate) fn expand_interval_predicate(&self, predicate: Predicate) -> Vec<Predicate> {
         let domain = predicate.get_domain();
         match predicate.get_predicate_type() {

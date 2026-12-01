@@ -94,10 +94,29 @@ impl ProofLog {
         let inference_tag = constraint_tags.next_key();
 
         if cfg!(feature = "check-deductions") {
-            self.supporting_inferences.push(SupportingInference {
-                premises: premises.clone().into_iter().collect(),
-                consequent: propagated,
-            });
+            // The deduction checker does not know the meaning of interval predicates, so these
+            // are expanded into the predicates over single values which are equivalent to them;
+            // a consequent which expands into multiple predicates leads to one inference per
+            // predicate.
+            let premises: Vec<Predicate> = premises
+                .clone()
+                .into_iter()
+                .flat_map(|premise| assignments.expand_interval_predicate(premise))
+                .collect();
+            match propagated {
+                Some(consequent) => {
+                    for consequent in assignments.expand_interval_predicate(consequent) {
+                        self.supporting_inferences.push(SupportingInference {
+                            premises: premises.clone(),
+                            consequent: Some(consequent),
+                        });
+                    }
+                }
+                None => self.supporting_inferences.push(SupportingInference {
+                    premises,
+                    consequent: None,
+                }),
+            }
         }
 
         let Some(ProofImpl::CpProof {
@@ -225,7 +244,13 @@ impl ProofLog {
         let constraint_tag = constraint_tags.next_key();
 
         if cfg!(feature = "check-deductions") {
-            self.verify_deduction_at_runtime(premises.clone());
+            self.verify_deduction_at_runtime(
+                premises
+                    .clone()
+                    .into_iter()
+                    .flat_map(|premise| assignments.expand_interval_predicate(premise))
+                    .collect::<Vec<_>>(),
+            );
         }
 
         match &mut self.internal_proof {
