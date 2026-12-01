@@ -893,24 +893,15 @@ impl Assignments {
             .synchronise(new_checkpoint)
             .enumerate()
             .for_each(|(index, entry)| {
-                // Calculate how many values are re-introduced into the domain.
                 let domain_id = entry.predicate.get_domain();
                 let lower_bound_before = self.domains[domain_id].lower_bound();
                 let upper_bound_before = self.domains[domain_id].upper_bound();
 
                 let trail_index = num_trail_entries_before_synchronisation - index - 1;
 
-                let add_on_upper_bound = entry.old_upper_bound.abs_diff(upper_bound_before) as u64;
-                let add_on_lower_bound = entry.old_lower_bound.abs_diff(lower_bound_before) as u64;
-                self.pruned_values -= add_on_upper_bound + add_on_lower_bound;
-
-                if add_on_lower_bound + add_on_upper_bound == 0 {
-                    self.pruned_values -= entry.num_removed_values();
-                }
-
                 let fixed_before =
                     self.domains[domain_id].lower_bound() == self.domains[domain_id].upper_bound();
-                self.domains[domain_id].undo_trail_entry(&entry);
+                self.pruned_values -= self.domains[domain_id].undo_trail_entry(&entry);
 
                 let new_lower_bound = self.domains[domain_id].lower_bound();
                 let new_upper_bound = self.domains[domain_id].upper_bound();
@@ -943,7 +934,7 @@ impl Assignments {
     pub(crate) fn remove_last_trail_element(&mut self) -> (Predicate, ReasonRef) {
         let entry = self.trail.pop().unwrap();
         let domain_id = entry.predicate.get_domain();
-        self.domains[domain_id].undo_trail_entry(&entry);
+        let _ = self.domains[domain_id].undo_trail_entry(&entry);
         self.update_bounds_snapshot(domain_id);
 
         let reason_ref = entry.reason.unwrap();
@@ -1036,17 +1027,6 @@ impl ConstraintProgrammingTrailEntry {
                 predicate
             }
         })
-    }
-
-    /// Returns the number of values removed by this entry if it is a disequality entry, and 0
-    /// otherwise.
-    fn num_removed_values(&self) -> u64 {
-        if !self.predicate.is_not_equal_predicate() {
-            return 0;
-        }
-
-        let start = self.predicate.get_right_hand_side();
-        self.range_end.unwrap_or(start).abs_diff(start) as u64 + 1
     }
 }
 
@@ -1532,8 +1512,17 @@ impl IntegerDomain {
         }
     }
 
-    fn undo_trail_entry(&mut self, entry: &ConstraintProgrammingTrailEntry) {
+    /// Undoes the given trail entry, and returns the number of values which are re-introduced
+    /// into the domain (mirroring how [`Assignments::pruned_values`] is increased).
+    ///
+    /// This is the distance by which the bounds move, plus the size of the removed hole if it did
+    /// not move a bound. Note that this is an over-approximation, since the values between the old
+    /// and new bound may include values which are still removed by other holes.
+    fn undo_trail_entry(&mut self, entry: &ConstraintProgrammingTrailEntry) -> u64 {
         let domain_id = entry.predicate.get_domain();
+        let lower_bound_before = self.lower_bound();
+        let upper_bound_before = self.upper_bound();
+        let mut num_values_in_hole = 0;
         match entry.predicate.get_predicate_type() {
             PredicateType::LowerBound => {
                 pumpkin_assert_moderate!(domain_id == self.id);
@@ -1566,6 +1555,12 @@ impl IntegerDomain {
                 pumpkin_assert_moderate!(
                     removed_start == hole_update.start && removed_piece.end == hole_update.end
                 );
+                // If the hole moved a bound, then its values are counted by the bound change.
+                if !hole_update.triggered_lower_bound_update
+                    && !hole_update.triggered_upper_bound_update
+                {
+                    num_values_in_hole = hole_update.end.abs_diff(hole_update.start) as u64 + 1;
+                }
 
                 if hole_update.triggered_lower_bound_update {
                     let _ = self.lower_bound_updates.pop();
@@ -1598,6 +1593,10 @@ impl IntegerDomain {
         pumpkin_assert_eq_simple!(self.upper_bound(), entry.old_upper_bound);
 
         pumpkin_assert_moderate!(self.debug_bounds_check());
+
+        lower_bound_before.abs_diff(self.lower_bound()) as u64
+            + self.upper_bound().abs_diff(upper_bound_before) as u64
+            + num_values_in_hole
     }
 
     fn get_update_info(&self, predicate: &Predicate) -> Option<PairDecisionLevelTrailPosition> {
