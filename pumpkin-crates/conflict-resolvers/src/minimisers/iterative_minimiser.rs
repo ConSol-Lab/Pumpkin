@@ -54,10 +54,30 @@ struct IterativeDomain {
     upper_bound: Option<Predicate>,
     /// The right-hand sides of the not-equals predicates.
     not_equals: HashSet<i32>,
-    /// The interval predicates; these are not used for minimisation (they are neither removed nor
-    /// used to remove other predicates), but they are part of the minimal form (see
-    /// [`IterativeMinimiser::minimal_predicates`]).
-    interval_predicates: Vec<Predicate>,
+    /// The interval predicates, together with their intervals.
+    ///
+    /// A `[x not in [a, b]]` predicate removes the disequality predicates for values in `[a, b]`
+    /// and the interval predicates which it contains, and is removed by bounds which exclude
+    /// `[a, b]`; it is not used to tighten the bounds (e.g., `[x >= a] /\ [x not in [a, b]]` is
+    /// not replaced by `[x >= b + 1]`). A `[x in [a, b]]` predicate is not used for minimisation.
+    interval_predicates: Vec<IntervalPredicate>,
+}
+
+/// An interval predicate in the nogood, together with its interval `[lower_bound, upper_bound]`.
+#[derive(Clone, Copy, Debug)]
+struct IntervalPredicate {
+    predicate: Predicate,
+    lower_bound: i32,
+    upper_bound: i32,
+}
+
+impl IntervalPredicate {
+    /// Returns whether this is a `[x not in [a, b]]` predicate with `a <= value <= b`.
+    fn excludes(&self, value: i32) -> bool {
+        self.predicate.get_predicate_type() == PredicateType::NotInInterval
+            && self.lower_bound <= value
+            && value <= self.upper_bound
+    }
 }
 
 /// The induced domain of the root-level predicates of the working nogood.
@@ -151,7 +171,29 @@ impl IterativeDomain {
                     .iter()
                     .map(|&hole| predicate!(domain != hole)),
             )
+            .chain(self.not_in_interval_predicates(|_| true))
             .collect()
+    }
+
+    /// Returns the `[x not in [a, b]]` predicates for which `filter` holds.
+    fn not_in_interval_predicates(
+        &self,
+        filter: impl Fn(&IntervalPredicate) -> bool,
+    ) -> impl Iterator<Item = Predicate> {
+        self.interval_predicates
+            .iter()
+            .filter(move |interval| {
+                interval.predicate.get_predicate_type() == PredicateType::NotInInterval
+                    && filter(interval)
+            })
+            .map(|interval| interval.predicate)
+    }
+
+    /// Returns whether `value` is excluded by a `[x not in [a, b]]` predicate.
+    fn is_excluded_by_interval(&self, value: i32) -> bool {
+        self.interval_predicates
+            .iter()
+            .any(|interval| interval.excludes(value))
     }
 
     /// Returns the non-root lower-bound predicate and the non-root not-equals predicates below
@@ -168,6 +210,7 @@ impl IterativeDomain {
                     .filter(|&&hole| hole < value)
                     .map(|&hole| predicate!(domain != hole)),
             )
+            .chain(self.not_in_interval_predicates(|interval| interval.upper_bound < value))
             .collect()
     }
 
@@ -185,6 +228,7 @@ impl IterativeDomain {
                     .filter(|&&hole| hole > value)
                     .map(|&hole| predicate!(domain != hole)),
             )
+            .chain(self.not_in_interval_predicates(|interval| interval.lower_bound > value))
             .collect()
     }
 }
@@ -262,7 +306,7 @@ impl IterativeMinimiser {
         if predicate.is_interval_predicate() {
             entry
                 .interval_predicates
-                .retain(|&interval_predicate| interval_predicate != predicate);
+                .retain(|interval| interval.predicate != predicate);
             return;
         }
 
@@ -288,7 +332,12 @@ impl IterativeMinimiser {
 
         match predicate.get_predicate_type() {
             PredicateType::NotInInterval | PredicateType::InInterval => {
-                entry.interval_predicates.push(predicate);
+                let (lower_bound, upper_bound) = context.interval_of(predicate);
+                entry.interval_predicates.push(IntervalPredicate {
+                    predicate,
+                    lower_bound,
+                    upper_bound,
+                });
             }
             PredicateType::LowerBound => {
                 pumpkin_assert_simple!(entry.lower_bound.is_none());
@@ -409,7 +458,12 @@ impl IterativeMinimiser {
                     .filter(move |&&hole| lower_bound < hole && hole < upper_bound)
                     .map(move |&hole| predicate!(domain != hole)),
             )
-            .chain(entry.interval_predicates.iter().copied())
+            .chain(
+                entry
+                    .interval_predicates
+                    .iter()
+                    .map(|interval| interval.predicate),
+            )
     }
 
     /// Logs the root-level inferences to the proof.
@@ -435,18 +489,8 @@ impl IterativeMinimiser {
         predicate: Predicate,
         context: &mut ConflictAnalysisContext,
     ) -> ProcessingResult {
-        // Interval predicates are not used for minimisation; they are only redundant if they are
-        // already part of the nogood.
         if predicate.is_interval_predicate() {
-            let is_present = self
-                .domains
-                .get(&predicate.get_domain())
-                .is_some_and(|entry| entry.interval_predicates.contains(&predicate));
-            return if is_present {
-                ProcessingResult::Redundant
-            } else {
-                ProcessingResult::NotRedundant
-            };
+            return self.process_interval_predicate(predicate, context);
         }
 
         let domain = predicate.get_domain();
@@ -605,7 +649,11 @@ impl IterativeMinimiser {
                     self.statistics.num_redundant += 1;
                     // [x >= v], [x != v'] => [x >= v] where v' < v
                     ProcessingResult::Redundant
-                } else if entry.is_hole(predicate.get_right_hand_side()) {
+                } else if entry.is_hole(predicate.get_right_hand_side())
+                    || entry.is_excluded_by_interval(predicate.get_right_hand_side())
+                {
+                    // [x != v], [x != v] => [x != v]
+                    // [x not in [a, b]], [x != v] => [x not in [a, b]] where a <= v <= b
                     self.statistics.num_redundant += 1;
                     ProcessingResult::Redundant
                 } else {
@@ -624,6 +672,76 @@ impl IterativeMinimiser {
                     ProcessingResult::ReplacedPresent { removed }
                 }
             }
+        }
+    }
+}
+
+impl IterativeMinimiser {
+    /// Processes an interval predicate (see [`IterativeMinimiser::process_predicate`]).
+    ///
+    /// A `[x not in [a, b]]` predicate is redundant if every value in `[a, b]` is excluded by the
+    /// other predicates over `x`, and otherwise replaces the disequality predicates for values in
+    /// `[a, b]` and the `[x not in [c, d]]` predicates with `[c, d]` within `[a, b]`. A
+    /// `[x in [a, b]]` predicate is only redundant if it is already present.
+    fn process_interval_predicate(
+        &mut self,
+        predicate: Predicate,
+        context: &mut ConflictAnalysisContext,
+    ) -> ProcessingResult {
+        let domain = predicate.get_domain();
+        let Some(entry) = self.domains.get(&domain) else {
+            return ProcessingResult::NotRedundant;
+        };
+
+        if entry
+            .interval_predicates
+            .iter()
+            .any(|interval| interval.predicate == predicate)
+        {
+            self.statistics.num_redundant += 1;
+            return ProcessingResult::Redundant;
+        }
+
+        if predicate.get_predicate_type() != PredicateType::NotInInterval || entry.is_empty() {
+            return ProcessingResult::NotRedundant;
+        }
+
+        Self::log_root_inferences(context, domain, entry);
+
+        let (interval_lower_bound, interval_upper_bound) = context.interval_of(predicate);
+        let (lower_bound, upper_bound) = entry.bounds();
+
+        // [x >= v] => [x not in [a, b]] where b < v (and similar for the other predicates)
+        let is_implied = (interval_lower_bound..=interval_upper_bound).all(|value| {
+            value < lower_bound
+                || value > upper_bound
+                || entry.is_hole(value)
+                || entry.is_excluded_by_interval(value)
+        });
+        if is_implied {
+            self.statistics.num_redundant += 1;
+            return ProcessingResult::Redundant;
+        }
+
+        // [x not in [a, b]], [x != v] => [x not in [a, b]] where a <= v <= b
+        // [x not in [a, b]], [x not in [c, d]] => [x not in [a, b]] where a <= c and d <= b
+        let removed: Vec<Predicate> = entry
+            .not_equals
+            .iter()
+            .filter(|&&hole| interval_lower_bound <= hole && hole <= interval_upper_bound)
+            .map(|&hole| predicate!(domain != hole))
+            .chain(entry.not_in_interval_predicates(|interval| {
+                interval_lower_bound <= interval.lower_bound
+                    && interval.upper_bound <= interval_upper_bound
+            }))
+            .collect();
+
+        if removed.is_empty() {
+            self.statistics.num_non_redundant += 1;
+            ProcessingResult::NotRedundant
+        } else {
+            self.statistics.num_removed_by_hole += 1;
+            ProcessingResult::ReplacedPresent { removed }
         }
     }
 }

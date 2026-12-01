@@ -176,6 +176,12 @@ impl ConflictAnalysisContext<'_> {
         )
     }
 
+    /// Returns the interval `[a, b]` of the provided interval predicate (`[x not in [a, b]]` or
+    /// `[x in [a, b]]`).
+    pub fn interval_of(&self, interval_predicate: Predicate) -> (i32, i32) {
+        self.state.assignments.interval(interval_predicate)
+    }
+
     /// Replaces disequality predicates in the learned nogood by the interval predicate whose
     /// posting removed their values, if at least two of them were removed by the same interval
     /// predicate; this shortens the nogood.
