@@ -1,3 +1,4 @@
+use pumpkin_core::asserts::pumpkin_assert_moderate;
 use pumpkin_core::asserts::pumpkin_assert_simple;
 use pumpkin_core::conflict_resolving::ConflictAnalysisContext;
 use pumpkin_core::containers::HashMap;
@@ -54,14 +55,20 @@ struct IterativeDomain {
     upper_bound: Option<Predicate>,
     /// The right-hand sides of the not-equals predicates.
     not_equals: HashSet<i32>,
-    /// The interval predicates, together with their intervals.
+    /// The `[x not in [a, b]]` predicates, together with their intervals, sorted by the start of
+    /// their interval.
     ///
     /// A `[x not in [a, b]]` predicate removes the disequality predicates for values in `[a, b]`
     /// and the interval predicates which it contains, it is removed by bounds which exclude
     /// `[a, b]`, and it is merged with a bound within `[a, b]` (e.g., `[x >= a] /\ [x not in [a,
-    /// b]]` is replaced by `[x >= b + 1]`). A `[x in [a, b]]` predicate is not used for
-    /// minimisation.
+    /// b]]` is replaced by `[x >= b + 1]`).
+    ///
+    /// Since no interval contains another one (the contained one is removed), the intervals are
+    /// then also sorted by their end; the queries rely on this to find an interval using binary
+    /// search, but they only return intervals which satisfy the query.
     interval_predicates: Vec<IntervalPredicate>,
+    /// The `[x in [a, b]]` predicates; these are not used for minimisation.
+    in_interval_predicates: Vec<Predicate>,
 }
 
 /// An interval predicate in the nogood, together with its interval `[lower_bound, upper_bound]`.
@@ -73,11 +80,9 @@ struct IntervalPredicate {
 }
 
 impl IntervalPredicate {
-    /// Returns whether this is a `[x not in [a, b]]` predicate with `a <= value <= b`.
+    /// Returns whether `a <= value <= b` for this `[x not in [a, b]]` predicate.
     fn excludes(&self, value: i32) -> bool {
-        self.predicate.get_predicate_type() == PredicateType::NotInInterval
-            && self.lower_bound <= value
-            && value <= self.upper_bound
+        self.lower_bound <= value && value <= self.upper_bound
     }
 }
 
@@ -117,6 +122,7 @@ impl IterativeDomain {
             upper_bound: None,
             not_equals: HashSet::default(),
             interval_predicates: Vec::new(),
+            in_interval_predicates: Vec::new(),
         }
     }
 
@@ -125,6 +131,8 @@ impl IterativeDomain {
         self.lower_bound.is_none()
             && self.upper_bound.is_none()
             && self.not_equals.is_empty()
+            && self.interval_predicates.is_empty()
+            && self.in_interval_predicates.is_empty()
             && !self.root_domain.has_root_predicates
     }
 
@@ -183,39 +191,45 @@ impl IterativeDomain {
     ) -> impl Iterator<Item = Predicate> {
         self.interval_predicates
             .iter()
-            .filter(move |interval| {
-                interval.predicate.get_predicate_type() == PredicateType::NotInInterval
-                    && filter(interval)
-            })
+            .filter(move |interval| filter(interval))
             .map(|interval| interval.predicate)
     }
 
     /// Returns the `[x not in [a, b]]` predicate with `a <= value <= b` which has the largest `b`.
+    ///
+    /// This is the last interval which starts at or before `value` (see
+    /// [`IterativeDomain::interval_predicates`]).
     fn not_in_interval_with_largest_end_containing(&self, value: i32) -> Option<IntervalPredicate> {
-        self.interval_predicates
-            .iter()
+        let index = self
+            .interval_predicates
+            .partition_point(|interval| interval.lower_bound <= value);
+        index
+            .checked_sub(1)
+            .map(|index| self.interval_predicates[index])
             .filter(|interval| interval.excludes(value))
-            .max_by_key(|interval| interval.upper_bound)
-            .copied()
     }
 
     /// Returns the `[x not in [a, b]]` predicate with `a <= value <= b` which has the smallest `a`.
+    ///
+    /// This is the first interval which ends at or after `value` (see
+    /// [`IterativeDomain::interval_predicates`]).
     fn not_in_interval_with_smallest_start_containing(
         &self,
         value: i32,
     ) -> Option<IntervalPredicate> {
+        let index = self
+            .interval_predicates
+            .partition_point(|interval| interval.upper_bound < value);
         self.interval_predicates
-            .iter()
-            .filter(|interval| interval.excludes(value))
-            .min_by_key(|interval| interval.lower_bound)
+            .get(index)
             .copied()
+            .filter(|interval| interval.excludes(value))
     }
 
     /// Returns whether `value` is excluded by a `[x not in [a, b]]` predicate.
     fn is_excluded_by_interval(&self, value: i32) -> bool {
-        self.interval_predicates
-            .iter()
-            .any(|interval| interval.excludes(value))
+        self.not_in_interval_with_largest_end_containing(value)
+            .is_some()
     }
 
     /// Returns the non-root lower-bound predicate and the non-root not-equals predicates below
@@ -328,10 +342,16 @@ impl IterativeMinimiser {
             return;
         }
 
-        if predicate.is_interval_predicate() {
+        if predicate.get_predicate_type() == PredicateType::NotInInterval {
             entry
                 .interval_predicates
                 .retain(|interval| interval.predicate != predicate);
+            return;
+        }
+        if predicate.get_predicate_type() == PredicateType::InInterval {
+            entry
+                .in_interval_predicates
+                .retain(|&in_interval| in_interval != predicate);
             return;
         }
 
@@ -356,14 +376,29 @@ impl IterativeMinimiser {
             .or_insert_with(|| IterativeDomain::new(domain, context));
 
         match predicate.get_predicate_type() {
-            PredicateType::NotInInterval | PredicateType::InInterval => {
+            PredicateType::NotInInterval => {
                 let (lower_bound, upper_bound) = context.interval_of(predicate);
-                entry.interval_predicates.push(IntervalPredicate {
-                    predicate,
-                    lower_bound,
-                    upper_bound,
-                });
+                let index = entry
+                    .interval_predicates
+                    .partition_point(|interval| interval.lower_bound < lower_bound);
+                entry.interval_predicates.insert(
+                    index,
+                    IntervalPredicate {
+                        predicate,
+                        lower_bound,
+                        upper_bound,
+                    },
+                );
+                pumpkin_assert_moderate!(
+                    entry.interval_predicates.is_sorted_by(|first, second| {
+                        first.lower_bound < second.lower_bound
+                            && first.upper_bound < second.upper_bound
+                    }),
+                    "no interval should contain another one: {:?}",
+                    entry.interval_predicates
+                );
             }
+            PredicateType::InInterval => entry.in_interval_predicates.push(predicate),
             PredicateType::LowerBound => {
                 pumpkin_assert_simple!(entry.lower_bound.is_none());
                 entry.lower_bound = Some(predicate);
@@ -489,6 +524,7 @@ impl IterativeMinimiser {
                     .iter()
                     .map(|interval| interval.predicate),
             )
+            .chain(entry.in_interval_predicates.iter().copied())
     }
 
     /// Logs the root-level inferences to the proof.
@@ -756,6 +792,7 @@ impl IterativeMinimiser {
             .interval_predicates
             .iter()
             .any(|interval| interval.predicate == predicate)
+            || entry.in_interval_predicates.contains(&predicate)
         {
             self.statistics.num_redundant += 1;
             return ProcessingResult::Redundant;
@@ -771,12 +808,26 @@ impl IterativeMinimiser {
         let (lower_bound, upper_bound) = entry.bounds();
 
         // [x >= v] => [x not in [a, b]] where b < v (and similar for the other predicates)
-        let is_implied = (interval_lower_bound..=interval_upper_bound).all(|value| {
-            value < lower_bound
-                || value > upper_bound
-                || entry.is_hole(value)
-                || entry.is_excluded_by_interval(value)
-        });
+        //
+        // The values of the interval are checked from left to right, skipping the values excluded
+        // by an interval predicate at once.
+        let mut value = interval_lower_bound.max(lower_bound);
+        let is_implied = loop {
+            if value > interval_upper_bound || value > upper_bound {
+                break true;
+            }
+            if entry.is_hole(value) {
+                value += 1;
+            } else if let Some(interval) = entry.not_in_interval_with_largest_end_containing(value)
+            {
+                if interval.upper_bound >= interval_upper_bound {
+                    break true;
+                }
+                value = interval.upper_bound + 1;
+            } else {
+                break false;
+            }
+        };
         if is_implied {
             self.statistics.num_redundant += 1;
             return ProcessingResult::Redundant;
