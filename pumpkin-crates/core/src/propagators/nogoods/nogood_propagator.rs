@@ -271,6 +271,14 @@ struct LearnedNogoodIds {
 }
 
 impl NogoodPropagator {
+    /// Returns whether interval predicates are used (see
+    /// [`LearningOptions::interval_predicate_min_run_length`]); only then can learned nogoods
+    /// contain interval predicates.
+    pub(crate) fn uses_interval_predicates(&self) -> bool {
+        self.propagation_mode == PropagationMode::ExtendedNogoodPropagation
+            && self.parameters.interval_predicate_min_run_length.is_some()
+    }
+
     /// Replace the watcher at `watcher_to_replace` with `i`.
     ///
     /// Note that this method does not remove any watchers but only adds a watcher to

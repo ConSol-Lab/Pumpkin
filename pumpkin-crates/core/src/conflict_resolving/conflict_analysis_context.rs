@@ -182,58 +182,85 @@ impl ConflictAnalysisContext<'_> {
         self.state.assignments.interval(interval_predicate)
     }
 
-    /// Replaces disequality predicates in the learned nogood by the interval predicate whose
-    /// posting removed their values, if at least two of them were removed by the same interval
-    /// predicate; this shortens the nogood.
+    /// Replaces predicates in the learned nogood which together exclude a run of consecutive
+    /// values of a variable (`[x != v]` and `[x not in [a, b]]`) by a single interval predicate
+    /// `[x not in [a, b]]` over that run; this shortens the nogood. Only done when interval
+    /// predicates are used by the nogood propagator.
     ///
-    /// A replacement is only made if the interval predicate became true at the same checkpoint as
-    /// the latest of the values it replaces, so that the asserting predicate and the backjump
-    /// checkpoint of the learned nogood remain the same.
-    pub fn replace_values_by_interval_predicates(&self, learned_nogood: &mut Vec<Predicate>) {
-        let mut candidates: Vec<(Predicate, usize)> = learned_nogood
-            .iter()
-            .enumerate()
-            .filter_map(|(index, predicate)| {
-                self.state
-                    .interval_predicate_removing(*predicate)
-                    .map(|interval_predicate| (interval_predicate, index))
-            })
-            .collect();
-        if candidates.len() < 2 {
+    /// A predicate `[x != v]` whose value was removed by posting an interval predicate is
+    /// considered to exclude all values of that interval, if the interval predicate became true
+    /// at the same checkpoint as `[x != v]`; this allows merging values which are not consecutive.
+    ///
+    /// The interval predicate becomes true at the latest checkpoint of the predicates it
+    /// replaces, so the asserting predicate and the backjump checkpoint of the learned nogood
+    /// remain the same.
+    pub fn replace_values_by_interval_predicates(&mut self, learned_nogood: &mut Vec<Predicate>) {
+        let uses_interval_predicates = self
+            .state
+            .get_propagator(self.nogood_propagator_handle)
+            .is_some_and(|nogood_propagator| nogood_propagator.uses_interval_predicates());
+        if !uses_interval_predicates {
             return;
         }
-        candidates.sort_unstable_by_key(|(interval_predicate, _)| {
-            (
-                interval_predicate.get_domain().id(),
-                interval_predicate.interval_id(),
-            )
-        });
+
+        // The excluded intervals of the predicates, as (domain, start, end, index in nogood).
+        let mut excluded: Vec<(DomainId, i32, i32, usize)> = learned_nogood
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &predicate)| {
+                let domain = predicate.get_domain();
+                let (start, end) = match predicate.get_predicate_type() {
+                    PredicateType::NotEqual => self
+                        .state
+                        .interval_predicate_removing(predicate)
+                        .filter(|&interval_predicate| {
+                            self.state.get_checkpoint_for_predicate(interval_predicate)
+                                == self.state.get_checkpoint_for_predicate(predicate)
+                        })
+                        .map(|interval_predicate| self.interval_of(interval_predicate))
+                        .unwrap_or((
+                            predicate.get_right_hand_side(),
+                            predicate.get_right_hand_side(),
+                        )),
+                    PredicateType::NotInInterval => self.interval_of(predicate),
+                    _ => return None,
+                };
+                Some((domain, start, end, index))
+            })
+            .collect();
+        if excluded.len() < 2 {
+            return;
+        }
+        excluded.sort_unstable_by_key(|&(domain, start, _, _)| (domain.id(), start));
 
         let mut indices_to_remove = Vec::new();
-        for group in candidates.chunk_by(|first, second| first.0 == second.0) {
-            if group.len() < 2 {
-                continue;
+        let mut group_start = 0;
+        while group_start < excluded.len() {
+            // A group consists of the intervals which together form a run of consecutive values.
+            let (domain, start, mut end, _) = excluded[group_start];
+            let mut group_end = group_start + 1;
+            while group_end < excluded.len()
+                && excluded[group_end].0 == domain
+                && excluded[group_end].1 <= end.saturating_add(1)
+            {
+                end = end.max(excluded[group_end].2);
+                group_end += 1;
             }
 
-            let interval_predicate = group[0].0;
-            let max_checkpoint = group
-                .iter()
-                .map(|(_, index)| {
-                    self.state
-                        .get_checkpoint_for_predicate(learned_nogood[*index])
-                })
-                .max()
-                .expect("the group is not empty");
-            if self.state.get_checkpoint_for_predicate(interval_predicate) != max_checkpoint {
-                continue;
+            if group_end - group_start >= 2 {
+                let interval_predicate = self
+                    .state
+                    .assignments
+                    .not_in_interval_predicate(domain, start, end);
+                learned_nogood[excluded[group_start].3] = interval_predicate;
+                indices_to_remove.extend(
+                    excluded[group_start + 1..group_end]
+                        .iter()
+                        .map(|&(_, _, _, index)| index),
+                );
             }
 
-            if learned_nogood.contains(&interval_predicate) {
-                indices_to_remove.extend(group.iter().map(|(_, index)| *index));
-            } else {
-                learned_nogood[group[0].1] = interval_predicate;
-                indices_to_remove.extend(group[1..].iter().map(|(_, index)| *index));
-            }
+            group_start = group_end;
         }
 
         indices_to_remove.sort_unstable();
@@ -658,5 +685,89 @@ impl HasAssignments for ConflictAnalysisContext<'_> {
 
     fn trailed_values_mut(&mut self) -> &mut TrailedValues {
         &mut self.state.trailed_values
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Solver;
+    use crate::branching::Brancher;
+    use crate::branching::BrancherEvent;
+    use crate::branching::SelectionContext;
+    use crate::engine::ConflictResolverType;
+    use crate::engine::SatisfactionSolverOptions;
+    use crate::options::LearningOptions;
+    use crate::predicate;
+    use crate::predicates::Predicate;
+    use crate::predicates::PredicateType;
+
+    #[derive(Debug)]
+    struct DummyBrancher;
+
+    impl Brancher for DummyBrancher {
+        fn next_decision(&mut self, _: &mut SelectionContext) -> Option<Predicate> {
+            unreachable!()
+        }
+
+        fn subscribe_to_events(&self) -> Vec<BrancherEvent> {
+            unreachable!()
+        }
+    }
+
+    /// Values removed at different checkpoints which form a run of consecutive values are replaced
+    /// by one interval predicate over the run, which becomes true at the latest of their
+    /// checkpoints; a value which is not part of a run is kept. Without interval predicates, the
+    /// nogood is not changed.
+    #[test]
+    fn runs_of_values_are_replaced_by_interval_predicates() {
+        for interval_predicate_min_run_length in [None, Some(2)] {
+            let mut solver = Solver::with_options(SatisfactionSolverOptions {
+                analysis_mode: ConflictResolverType::ExtendedCPIP,
+                learning_options: LearningOptions {
+                    interval_predicate_min_run_length,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let x = solver.new_bounded_integer(0, 20);
+            let _ = solver.propagate_to_fixpoint();
+            let mut brancher = DummyBrancher;
+            #[allow(deprecated, reason = "test")]
+            let mut context = solver.conflict_analysis_context(&mut brancher);
+
+            context.new_checkpoint();
+            let _ = context.post(predicate!(x != 3)).unwrap();
+            let _ = context.post(predicate!(x != 4)).unwrap();
+            context.new_checkpoint();
+            let _ = context.post(predicate!(x != 5)).unwrap();
+            let _ = context.post(predicate!(x != 10)).unwrap();
+
+            let nogood = vec![
+                predicate!(x != 5),
+                predicate!(x != 10),
+                predicate!(x != 3),
+                predicate!(x != 4),
+            ];
+            let mut learned_nogood = nogood.clone();
+            context.replace_values_by_interval_predicates(&mut learned_nogood);
+
+            if interval_predicate_min_run_length.is_none() {
+                assert_eq!(learned_nogood, nogood);
+                continue;
+            }
+            assert_eq!(learned_nogood.len(), 2);
+            assert!(learned_nogood.contains(&predicate!(x != 10)));
+            let interval_predicate = *learned_nogood
+                .iter()
+                .find(|predicate| predicate.get_predicate_type() == PredicateType::NotInInterval)
+                .expect("the run [3, 5] should be replaced by an interval predicate");
+            assert_eq!(context.interval_of(interval_predicate), (3, 5));
+            assert_eq!(
+                context
+                    .state
+                    .get_checkpoint_for_predicate(interval_predicate),
+                Some(2)
+            );
+        }
     }
 }
