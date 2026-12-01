@@ -1062,61 +1062,71 @@ impl NogoodPropagator {
         // not in the domain anymore are skipped.
         //
         // Since the exceptions are sorted and contain no duplicates (see
-        // `DomainDescription::complete`), we start from the first exception in the range rather
-        // than going over all of them.
-        let first_exception_index = exceptions.partition_point(|&exception| exception < lb);
-        let mut gap_start = lb;
-        for gap_end in exceptions[first_exception_index..]
+        // `DomainDescription::complete`), we go over the exceptions within `lb..=ub` in order,
+        // starting from the first one. The exceptions should stay in the domain, so a gap ends
+        // directly before an exception (at `exception - 1`), and the next gap starts directly after
+        // it (at `exception + 1`). The first gap starts at `lb`, and the last gap ends at `ub`,
+        // which is handled by treating `ub + 1` as an additional exception.
+        //
+        // For example, with the range [5, 15] and the exceptions [8, 9, 12], the gaps are [5, 7],
+        // [9, 8] (which is empty, since 8 and 9 are adjacent), [10, 11], and [13, 15].
+
+        let mut next_gap_start = lb;
+
+        let first_exception_in_range = exceptions.partition_point(|&exception| exception < lb);
+        for exception in exceptions[first_exception_in_range..]
             .iter()
-            .take_while(|&&exception| exception <= ub)
-            .map(|exception| exception - 1)
-            .chain(std::iter::once(ub))
+            .copied()
+            .take_while(|&exception| exception <= ub)
+            .chain(std::iter::once(ub + 1))
         {
-            if gap_start <= gap_end {
-                // The reason consists of:
-                // 1) All predicates which reason over a different domain than the propagated
-                //    predicate (which are all guaranteed to be satisfied)
-                let reason = if let Some(nogood_id) = nogood_id {
-                    Reason::DynamicLazy(
-                        LazyNogoodExplanation::new()
-                            .with_nogood_id(nogood_id)
-                            .with_explains_extended_propagation(true)
-                            .into(),
-                    )
-                } else {
-                    (
-                        nogood
-                            .iter()
-                            .filter_map(|predicate_id| {
-                                let predicate = context.get_predicate(*predicate_id);
+            let gap_start = std::mem::replace(&mut next_gap_start, exception + 1);
+            let gap_end = exception - 1;
 
-                                (predicate.get_domain() != propagated_domain).then_some(predicate)
-                            })
-                            .collect::<PropositionalConjunction>(),
-                        inference_code,
-                    )
-                        .into()
-                };
-
-                let num_trail_entries_before = context.trail_position();
-                let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
-                if result.is_err() {
-                    statistics
-                        .extended_propagation_statistics
-                        .num_variables_propagated += 1;
-                }
-                result?;
-
-                if context.trail_position() > num_trail_entries_before {
-                    propagated = true;
-                    statistics
-                        .extended_propagation_statistics
-                        .num_extended_disequality_propagations += 1;
-                }
+            // We skip the gaps which are empty or which have already been removed, to avoid
+            // creating a reason for them.
+            if gap_start > gap_end
+                || !context.contains_any_in_range(&propagated_domain, gap_start, gap_end)
+            {
+                continue;
             }
 
-            // The next gap starts after the exception.
-            gap_start = gap_end + 2;
+            // The reason consists of all predicates which reason over a different domain than the
+            // propagated predicate (which are all guaranteed to be satisfied).
+            let reason = if let Some(nogood_id) = nogood_id {
+                Reason::DynamicLazy(
+                    LazyNogoodExplanation::new()
+                        .with_nogood_id(nogood_id)
+                        .with_explains_extended_propagation(true)
+                        .into(),
+                )
+            } else {
+                (
+                    nogood
+                        .iter()
+                        .filter_map(|predicate_id| {
+                            let predicate = context.get_predicate(*predicate_id);
+
+                            (predicate.get_domain() != propagated_domain).then_some(predicate)
+                        })
+                        .collect::<PropositionalConjunction>(),
+                    inference_code,
+                )
+                    .into()
+            };
+
+            let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
+            if result.is_err() {
+                statistics
+                    .extended_propagation_statistics
+                    .num_variables_propagated += 1;
+            }
+            result?;
+
+            propagated = true;
+            statistics
+                .extended_propagation_statistics
+                .num_extended_disequality_propagations += 1;
         }
 
         if propagated {
