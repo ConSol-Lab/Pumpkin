@@ -81,6 +81,11 @@ pub struct State {
 
     /// The [`ConstraintTag`]s generated for this proof.
     pub(crate) constraint_tags: KeyGenerator<ConstraintTag>,
+    /// Whether interval predicates are used (see
+    /// `LearningOptions::interval_predicate_min_run_length`); only then are values which were
+    /// removed together explained at once using interval predicates (see
+    /// [`State::get_propagation_reason`]).
+    pub(crate) explain_with_interval_predicates: bool,
 
     statistics: StateStatistics,
 
@@ -115,6 +120,7 @@ impl Default for State {
             notification_engine: NotificationEngine::default(),
             statistics: StateStatistics::default(),
             constraint_tags: KeyGenerator::default(),
+            explain_with_interval_predicates: false,
             checkers: CheckerStore::default(),
         };
         // As a convention, the assignments contain a dummy domain_id=0, which represents a 0-1
@@ -347,7 +353,8 @@ impl State {
     /// This is the same as [`State::is_on_trail`], but it avoids looking up the trail position
     /// again if it is already known.
     pub fn is_on_trail_at(&self, predicate: Predicate, trail_position: usize) -> bool {
-        self.assignments.trail[trail_position].covers(predicate)
+        self.assignments
+            .trail_entry_covers(trail_position, predicate)
     }
 
     /// Returns whether the trail position of the provided [`Predicate`].
@@ -996,9 +1003,12 @@ impl State {
         let trail_entry = self.assignments.get_trail_entry(trail_position);
 
         // We distinguish between three cases:
-        // 1) The predicate is explicitly present on the trail (possibly as one of the values
-        //    removed by a trail entry which removes a range of values).
-        if trail_entry.covers(predicate) {
+        // 1) The predicate is explicitly present on the trail (possibly as one of the values, or an
+        //    interval of the values, removed by a trail entry which removes a range of values).
+        if self
+            .assignments
+            .trail_entry_covers(trail_position, predicate)
+        {
             // A value which was removed because an interval predicate was posted is explained by
             // that interval predicate (which in turn is explained by the reason of the entry).
             if let Some(interval_predicate) =
@@ -1077,12 +1087,25 @@ impl State {
                         // only look for reasons for predicates from the current decision
                         // level, and we never look for reasons at the root level.
 
-                        let one_less_bound_predicate =
-                            predicate!(domain_id >= input_lower_bound - 1);
-
-                        let not_equals_predicate = predicate!(domain_id != input_lower_bound - 1);
-                        reason_buffer.extend(std::iter::once(one_less_bound_predicate));
-                        reason_buffer.extend(std::iter::once(not_equals_predicate));
+                        // With interval predicates, rather than doing this one value at a time,
+                        // the reason is directly given as the trail predicate together with the
+                        // removed values in between, which is what this recursion would lead to.
+                        if self.explain_with_interval_predicates {
+                            reason_buffer.extend(std::iter::once(trail_entry.predicate));
+                            self.extend_with_removed_pieces(
+                                domain_id,
+                                trail_lower_bound,
+                                input_lower_bound - 1,
+                                reason_buffer,
+                            );
+                        } else {
+                            let one_less_bound_predicate =
+                                predicate!(domain_id >= input_lower_bound - 1);
+                            let not_equals_predicate =
+                                predicate!(domain_id != input_lower_bound - 1);
+                            reason_buffer.extend(std::iter::once(one_less_bound_predicate));
+                            reason_buffer.extend(std::iter::once(not_equals_predicate));
+                        }
                     }
                 }
                 (PredicateType::LowerBound, PredicateType::NotEqual) => {
@@ -1140,12 +1163,25 @@ impl State {
                         // The reason of the input predicate [x <= a] is computed recursively as
                         // the reason for [x <= a + 1] & [x != a + 1].
 
-                        let new_ub_predicate =
-                            predicate!(predicate.get_domain() <= input_upper_bound + 1);
-                        let not_equal_predicate =
-                            predicate!(predicate.get_domain() != input_upper_bound + 1);
-                        reason_buffer.extend(std::iter::once(new_ub_predicate));
-                        reason_buffer.extend(std::iter::once(not_equal_predicate));
+                        // With interval predicates, rather than doing this one value at a time,
+                        // the reason is directly given as the trail predicate together with the
+                        // removed values in between, which is what this recursion would lead to.
+                        if self.explain_with_interval_predicates {
+                            reason_buffer.extend(std::iter::once(trail_entry.predicate));
+                            self.extend_with_removed_pieces(
+                                predicate.get_domain(),
+                                input_upper_bound + 1,
+                                trail_upper_bound,
+                                reason_buffer,
+                            );
+                        } else {
+                            let new_ub_predicate =
+                                predicate!(predicate.get_domain() <= input_upper_bound + 1);
+                            let not_equal_predicate =
+                                predicate!(predicate.get_domain() != input_upper_bound + 1);
+                            reason_buffer.extend(std::iter::once(new_ub_predicate));
+                            reason_buffer.extend(std::iter::once(not_equal_predicate));
+                        }
                     }
                 }
                 (PredicateType::UpperBound, PredicateType::NotEqual) => {
@@ -1198,14 +1234,31 @@ impl State {
                     pumpkin_assert_simple!(input_lower_bound > not_equal_constant);
 
                     // The reason for the input predicate [x >= a] is computed recursively as
-                    // the reason for [x >= a - 1] & [x != a - 1].
-                    let new_lb_predicate =
-                        predicate!(predicate.get_domain() >= input_lower_bound - 1);
-                    let new_not_equals_predicate =
-                        predicate!(predicate.get_domain() != input_lower_bound - 1);
+                    // the reason for [x >= a - 1] & [x != a - 1]. With interval predicates,
+                    // rather than doing this one value at a time, the reason is directly given
+                    // as the lower bound before this trail entry together with the removed
+                    // values in between, which is what this recursion would lead to.
+                    let domain = predicate.get_domain();
+                    if self.explain_with_interval_predicates {
+                        let lower_bound_before = self
+                            .assignments
+                            .get_lower_bound_at_trail_position(domain, trail_position - 1);
+                        pumpkin_assert_simple!(lower_bound_before <= not_equal_constant);
 
-                    reason_buffer.extend(std::iter::once(new_lb_predicate));
-                    reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                        reason_buffer
+                            .extend(std::iter::once(predicate!(domain >= lower_bound_before)));
+                        self.extend_with_removed_pieces(
+                            domain,
+                            lower_bound_before,
+                            input_lower_bound - 1,
+                            reason_buffer,
+                        );
+                    } else {
+                        let new_lb_predicate = predicate!(domain >= input_lower_bound - 1);
+                        let new_not_equals_predicate = predicate!(domain != input_lower_bound - 1);
+                        reason_buffer.extend(std::iter::once(new_lb_predicate));
+                        reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                    }
                 }
                 (PredicateType::NotEqual, PredicateType::UpperBound) => {
                     let not_equal_constant = trail_entry.predicate.get_right_hand_side();
@@ -1227,14 +1280,31 @@ impl State {
                     pumpkin_assert_simple!(input_upper_bound < last_removed_value);
 
                     // The reason for the input predicate [x <= a] is computed recursively as
-                    // the reason for [x <= a + 1] & [x != a + 1].
-                    let new_ub_predicate =
-                        predicate!(predicate.get_domain() <= input_upper_bound + 1);
-                    let new_not_equals_predicate =
-                        predicate!(predicate.get_domain() != input_upper_bound + 1);
+                    // the reason for [x <= a + 1] & [x != a + 1]. With interval predicates,
+                    // rather than doing this one value at a time, the reason is directly given
+                    // as the upper bound before this trail entry together with the removed
+                    // values in between, which is what this recursion would lead to.
+                    let domain = predicate.get_domain();
+                    if self.explain_with_interval_predicates {
+                        let upper_bound_before = self
+                            .assignments
+                            .get_upper_bound_at_trail_position(domain, trail_position - 1);
+                        pumpkin_assert_simple!(upper_bound_before >= last_removed_value);
 
-                    reason_buffer.extend(std::iter::once(new_ub_predicate));
-                    reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                        reason_buffer
+                            .extend(std::iter::once(predicate!(domain <= upper_bound_before)));
+                        self.extend_with_removed_pieces(
+                            domain,
+                            input_upper_bound + 1,
+                            upper_bound_before,
+                            reason_buffer,
+                        );
+                    } else {
+                        let new_ub_predicate = predicate!(domain <= input_upper_bound + 1);
+                        let new_not_equals_predicate = predicate!(domain != input_upper_bound + 1);
+                        reason_buffer.extend(std::iter::once(new_ub_predicate));
+                        reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                    }
                 }
                 (PredicateType::NotEqual, PredicateType::Equal) => {
                     let equality_constant = predicate.get_right_hand_side();
@@ -1310,11 +1380,51 @@ impl State {
         ))
     }
 
-    /// Adds predicates over single values to `reason_buffer` which imply the provided interval
-    /// predicate, and which were true at the provided trail position (at which the interval
-    /// predicate became true).
+    /// Adds predicates to `reason_buffer` which state that the values `from..=to` of `domain` are
+    /// removed; all of these values should be in pieces of removed values (see
+    /// `Assignments::removed_pieces_in_range`).
+    ///
+    /// A piece of several values is added as one interval predicate (which the trail entry which
+    /// removed the piece explicitly set to true), and a single value as a disequality predicate.
+    fn extend_with_removed_pieces(
+        &mut self,
+        domain: DomainId,
+        from: i32,
+        to: i32,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+    ) {
+        let pieces: Vec<(i32, i32)> = self
+            .assignments
+            .removed_pieces_in_range(domain, from, to)
+            .collect();
+        pumpkin_assert_moderate!(
+            pieces
+                .iter()
+                .map(|&(start, end)| (end - start + 1) as usize)
+                .sum::<usize>()
+                == (to - from + 1) as usize,
+            "the values {from}..={to} of {domain} should all be removed"
+        );
+
+        for (start, end) in pieces {
+            if start == end {
+                reason_buffer.extend([predicate!(domain != start)]);
+            } else {
+                let piece_predicate = self
+                    .assignments
+                    .not_in_interval_predicate(domain, start, end);
+                reason_buffer.extend([piece_predicate]);
+            }
+        }
+    }
+
+    /// Adds predicates to `reason_buffer` which imply the provided interval predicate, and which
+    /// were true at the provided trail position (at which the interval predicate became true).
+    ///
+    /// The values of a `[x not in [a, b]]` within the bounds are split into the pieces which were
+    /// each removed by a single trail entry (see [`State::extend_with_removed_pieces`]).
     fn decompose_interval_predicate(
-        &self,
+        &mut self,
         predicate: Predicate,
         trail_position: usize,
         reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
@@ -1367,9 +1477,11 @@ impl State {
                     if domain_upper_bound < upper_bound {
                         reason_buffer.extend([predicate!(domain <= domain_upper_bound)]);
                     }
-                    reason_buffer.extend(
-                        (lower_bound.max(domain_lower_bound)..=upper_bound.min(domain_upper_bound))
-                            .map(|value| predicate!(domain != value)),
+                    self.extend_with_removed_pieces(
+                        domain,
+                        lower_bound.max(domain_lower_bound),
+                        upper_bound.min(domain_upper_bound),
+                        reason_buffer,
                     );
                 }
             }
@@ -1450,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn interval_predicates_are_decomposed_into_predicates_over_single_values() {
+    fn interval_predicates_are_decomposed_into_removed_pieces() {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
         let not_in = state.assignments.not_in_interval_predicate(x, 3, 6);
@@ -1488,7 +1600,8 @@ mod tests {
         assert_eq!(reason_of(&mut state, not_in), vec![predicate!(x >= 7)]);
 
         // The values of the interval are removed together with the lower-bound by one trail entry;
-        // the raised lower-bound cannot be used, since it is explained using the interval.
+        // the interval predicate is then explicitly set by that trail entry (and explained by its
+        // reason) rather than decomposed.
         let _ = state.restore_to(0);
         state.new_checkpoint();
         let _ = state.post(predicate!(x >= 2)).expect("no conflict");
@@ -1496,12 +1609,27 @@ mod tests {
             .assignments
             .remove_range_from_domain(x, 2, 6, None, &mut state.notification_engine)
             .expect("no conflict");
+        assert!(state.is_on_trail(not_in));
+
+        // The values of the interval are removed by several trail entries; the interval predicate
+        // is decomposed into the pieces removed by each of them.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state
+            .assignments
+            .remove_range_from_domain(x, 2, 4, None, &mut state.notification_engine)
+            .expect("no conflict");
+        let _ = state.post(predicate!(x != 5)).expect("no conflict");
+        let _ = state
+            .assignments
+            .remove_range_from_domain(x, 6, 8, None, &mut state.notification_engine)
+            .expect("no conflict");
+        let first_piece = state.assignments.not_in_interval_predicate(x, 3, 4);
         assert_eq!(
             reason_of(&mut state, not_in),
-            (3..=6)
-                .map(|value| predicate!(x != value))
-                .collect::<Vec<_>>()
+            vec![first_piece, predicate!(x != 5), predicate!(x != 6)]
         );
+        assert!(state.is_on_trail(first_piece));
 
         // A lower-bound within the interval is set, and raised above the interval since the
         // remaining values of the interval are holes; only the lower-bound which was set is used.
@@ -1571,6 +1699,16 @@ mod tests {
             state.get_propagation_reason(predicate!(x >= 4), &mut buffer, CurrentNogood::empty());
         assert!(inference_code.is_none());
         assert_eq!(buffer, vec![predicate!(x >= 3), predicate!(x != 3)]);
+
+        // With interval predicates, it is explained using the lower-bound before the range was
+        // removed, together with the removed values.
+        state.explain_with_interval_predicates = true;
+        let mut buffer = vec![];
+        let inference_code =
+            state.get_propagation_reason(predicate!(x >= 4), &mut buffer, CurrentNogood::empty());
+        assert!(inference_code.is_none());
+        let removed_values = state.assignments.not_in_interval_predicate(x, 0, 3);
+        assert_eq!(buffer, vec![predicate!(x >= 0), removed_values]);
     }
 
     #[test]
@@ -1603,6 +1741,16 @@ mod tests {
             state.get_propagation_reason(predicate!(x <= 8), &mut buffer, CurrentNogood::empty());
         assert!(inference_code.is_none());
         assert_eq!(buffer, vec![predicate!(x <= 9), predicate!(x != 9)]);
+
+        // With interval predicates, it is explained using the upper-bound before the range was
+        // removed, together with the removed values above it.
+        state.explain_with_interval_predicates = true;
+        let mut buffer = vec![];
+        let inference_code =
+            state.get_propagation_reason(predicate!(x <= 8), &mut buffer, CurrentNogood::empty());
+        assert!(inference_code.is_none());
+        let removed_values = state.assignments.not_in_interval_predicate(x, 9, 10);
+        assert_eq!(buffer, vec![predicate!(x <= 10), removed_values]);
     }
 
     #[test]

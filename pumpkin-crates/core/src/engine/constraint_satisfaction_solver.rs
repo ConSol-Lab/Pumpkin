@@ -297,6 +297,7 @@ impl ConstraintSatisfactionSolver {
                 !solver_options.proof_log.is_logging_proof(),
                 "interval predicates are not supported when logging a proof"
             );
+            state.explain_with_interval_predicates = true;
         }
 
         ConstraintSatisfactionSolver {

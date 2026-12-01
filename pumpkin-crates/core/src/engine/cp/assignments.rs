@@ -196,6 +196,47 @@ impl Assignments {
         self.trail[index].clone()
     }
 
+    /// Returns whether `predicate` was explicitly set to true by the trail entry at
+    /// `trail_position` (see [`ConstraintProgrammingTrailEntry::covers`]).
+    ///
+    /// In addition, an entry which removed a range of values covers every interval predicate
+    /// `[x not in [a, b]]` whose interval is contained in that range.
+    pub(crate) fn trail_entry_covers(&self, trail_position: usize, predicate: Predicate) -> bool {
+        let entry = &self.trail[trail_position];
+        if entry.covers(predicate) {
+            return true;
+        }
+
+        let Some(range_end) = entry.range_end else {
+            return false;
+        };
+        if predicate.get_predicate_type() != PredicateType::NotInInterval
+            || predicate.get_domain() != entry.predicate.get_domain()
+        {
+            return false;
+        }
+        let (lower_bound, upper_bound) = self.interval(predicate);
+        entry.predicate.get_right_hand_side() <= lower_bound && upper_bound <= range_end
+    }
+
+    /// Returns the pieces of removed values (see `IntegerDomain::holes`) of `domain_id` which
+    /// overlap with `from..=to`, clipped to that range, in increasing order; each piece was
+    /// removed by a single trail entry.
+    pub(crate) fn removed_pieces_in_range(
+        &self,
+        domain_id: DomainId,
+        from: i32,
+        to: i32,
+    ) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let domain = &self.domains[domain_id];
+        let first_index = domain.index_of_first_piece_after(from).saturating_sub(1);
+        domain.holes[first_index..]
+            .iter()
+            .take_while(move |&&(piece_start, _)| piece_start <= to)
+            .filter(move |&&(_, piece)| piece.end >= from)
+            .map(move |&(piece_start, piece)| (piece_start.max(from), piece.end.min(to)))
+    }
+
     // registers the domain of a new integer variable
     // note that this is an internal method that does _not_ allocate additional information
     // necessary for the solver apart from the domain when creating a new integer variable, use
