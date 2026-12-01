@@ -1350,6 +1350,11 @@ impl IntegerDomain {
             return false;
         }
 
+        // The bounds are always in the domain.
+        if first == self.lower_bound() || last == self.upper_bound() {
+            return true;
+        }
+
         let index_after_first = self.index_of_first_piece_after(first);
         let Some(first_piece_index) = index_after_first.checked_sub(1) else {
             // There is no piece which starts at or before `first`, so `first` is not a hole.
