@@ -193,7 +193,15 @@ impl NotificationEngine {
 
         let _ = watch_list.swap_remove(index);
 
-        // TODO: Can we remove the predicate from being tracked if it does not have watchers?
+        // An interval predicate is evaluated after every update of its domain while it is
+        // tracked, so it is no longer tracked once it does not have watchers.
+        //
+        // TODO: Can we remove the other predicates from being tracked if they do not have
+        // watchers?
+        if watch_list.is_empty() {
+            self.predicate_notifier
+                .untrack_interval_predicate(predicate_id);
+        }
     }
 
     pub(crate) fn watch_all_backtrack(

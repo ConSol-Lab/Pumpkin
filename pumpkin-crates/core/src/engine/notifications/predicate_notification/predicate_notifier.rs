@@ -200,6 +200,23 @@ impl PredicateNotifier {
         }
     }
 
+    /// Removes the provided [`PredicateId`] from the scope of the [`PredicateNotifier`] if it is an
+    /// interval predicate; otherwise, this does nothing.
+    pub(crate) fn untrack_interval_predicate(&mut self, id: PredicateId) {
+        let predicate = self.predicate_to_id.get_predicate(id);
+        if !predicate.is_interval_predicate() || !self.is_tracked.contains(id.index()) {
+            return;
+        }
+
+        let watchers = &mut self.interval_predicates[predicate.get_domain()];
+        let index = watchers
+            .iter()
+            .position(|watcher| watcher.predicate_id == id)
+            .expect("a tracked interval predicate has a watcher");
+        let _ = watchers.swap_remove(index);
+        let _ = self.is_tracked.remove(id.index());
+    }
+
     /// This method will extend the scope of [`PredicateNotifier`] by adding the provided
     /// [`Predicate`] to its scope.
     pub(crate) fn track_predicate(
@@ -262,6 +279,57 @@ mod tests {
     use super::*;
     use crate::engine::notifications::NotificationEngine;
     use crate::predicate;
+
+    #[test]
+    fn untracked_interval_predicates_are_not_notified() {
+        let mut notification_engine = NotificationEngine::test_default();
+        let mut assignments = Assignments::default();
+        let mut trailed_values = TrailedValues::default();
+        let x = assignments.grow(0, 10);
+        notification_engine.grow();
+        let not_in = assignments.not_in_interval_predicate(x, 3, 4);
+
+        let mut notifier = PredicateNotifier::default();
+        let not_in_id = notifier.predicate_to_id.get_id(not_in);
+        notifier.track_predicate(not_in_id, &mut trailed_values, &assignments);
+        notifier.untrack_interval_predicate(not_in_id);
+
+        assignments.new_checkpoint();
+        notifier.predicate_id_assignments.new_checkpoint();
+        trailed_values.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x != 3), None, &mut notification_engine)
+            .expect("non-empty domain");
+        let _ = assignments
+            .post_predicate(predicate!(x != 4), None, &mut notification_engine)
+            .expect("non-empty domain");
+        notifier.start_notification_round();
+        notifier.on_update(&mut trailed_values, &assignments, DomainEvent::Removal, x);
+        assert_eq!(notifier.drain_satisfied_predicates().count(), 0);
+
+        // After tracking it again, it is notified when it becomes true.
+        let _ = assignments.synchronise(0, &mut notification_engine);
+        notifier.predicate_id_assignments.synchronise(0);
+        trailed_values.synchronise(0);
+        notifier.track_predicate(not_in_id, &mut trailed_values, &assignments);
+        assignments.new_checkpoint();
+        notifier.predicate_id_assignments.new_checkpoint();
+        trailed_values.new_checkpoint();
+        let _ = assignments
+            .post_predicate(predicate!(x <= 2), None, &mut notification_engine)
+            .expect("non-empty domain");
+        notifier.start_notification_round();
+        notifier.on_update(
+            &mut trailed_values,
+            &assignments,
+            DomainEvent::UpperBound,
+            x,
+        );
+        assert_eq!(
+            notifier.drain_satisfied_predicates().collect::<Vec<_>>(),
+            vec![not_in_id]
+        );
+    }
 
     #[test]
     fn interval_predicates_are_notified_when_they_become_true() {
