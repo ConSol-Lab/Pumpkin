@@ -8,7 +8,6 @@ use crate::engine::TrailedValues;
 use crate::engine::notifications::NotificationEngine;
 use crate::engine::notifications::Watchers;
 use crate::engine::predicates::predicate::Predicate;
-use crate::engine::predicates::predicate::PredicateType;
 use crate::engine::reason::Reason;
 use crate::engine::reason::ReasonStore;
 use crate::engine::reason::StoredReason;
@@ -30,6 +29,7 @@ use crate::propagation::ReadDomains;
 use crate::pumpkin_assert_simple;
 use crate::variables::DomainId;
 use crate::variables::IntegerVariable;
+use crate::variables::RangeOfUnderlyingDomain;
 
 /// Provided to the propagator when it is notified of a domain event.
 ///
@@ -300,15 +300,16 @@ impl PropagationContext<'_> {
         start: i32,
         end: i32,
     ) -> bool {
-        match range_of_underlying_domain(var, start, end) {
-            Some((domain_id, range_start, range_end)) => {
-                self.assignments
-                    .contains_any_in_range(domain_id, range_start, range_end)
-            }
-            // Otherwise (e.g., for constants), we check the values within the bounds one by one.
-            None => (start.max(var.lower_bound(self.assignments))
-                ..=end.min(var.upper_bound(self.assignments)))
-                .any(|value| var.contains(self.assignments, value)),
+        match var.range_of_underlying_domain(start, end) {
+            RangeOfUnderlyingDomain::Domain {
+                domain_id,
+                range_start,
+                range_end,
+            } => self
+                .assignments
+                .contains_any_in_range(domain_id, range_start, range_end),
+            RangeOfUnderlyingDomain::Constant(_) => true,
+            RangeOfUnderlyingDomain::Empty => false,
         }
     }
 
@@ -364,48 +365,33 @@ impl PropagationContext<'_> {
         end: i32,
         reason: impl Into<Reason>,
     ) -> Result<(), EmptyDomainConflict> {
-        let range_of_underlying_domain = range_of_underlying_domain(var, start, end);
-
         // We reserve a slot for the reason up front, since the trail entries need to refer to it;
         // the reason itself is only stored if a value was actually removed (see below).
         let slot = self.reason_store.new_slot();
 
-        let modification_result =
-            if let Some((domain_id, range_start, range_end)) = range_of_underlying_domain {
-                // The values of the underlying domain are removed as runs of consecutive values,
-                // skipping the values which are not in the domain.
-                self.assignments.remove_range_from_domain(
-                    domain_id,
-                    range_start,
-                    range_end,
-                    Some(slot.reason_ref()),
-                    self.notification_engine,
-                )
-            } else {
-                // Otherwise (e.g., for constants), we remove the values within the bounds one by
-                // one, all sharing the same reason. We only go over the values within the bounds of
-                // `var` to avoid iterating over a (potentially large) range of values which are not
-                // in the domain anyway.
-                let first_value = start.max(var.lower_bound(self.assignments));
-                let last_value = end.min(var.upper_bound(self.assignments));
-
-                let mut modification_result = Ok(false);
-                for value in first_value..=last_value {
-                    match self.assignments.post_predicate(
-                        var.disequality_predicate(value),
-                        Some(slot.reason_ref()),
-                        self.notification_engine,
-                    ) {
-                        Ok(true) => modification_result = Ok(true),
-                        Ok(false) => {}
-                        Err(empty_domain) => {
-                            modification_result = Err(empty_domain);
-                            break;
-                        }
-                    }
-                }
-                modification_result
-            };
+        let modification_result = match var.range_of_underlying_domain(start, end) {
+            // The values of the underlying domain are removed as runs of consecutive values,
+            // skipping the values which are not in the domain.
+            RangeOfUnderlyingDomain::Domain {
+                domain_id,
+                range_start,
+                range_end,
+            } => self.assignments.remove_range_from_domain(
+                domain_id,
+                range_start,
+                range_end,
+                Some(slot.reason_ref()),
+                self.notification_engine,
+            ),
+            // Removing the value of a constant results in an empty domain (since the disequality
+            // predicate is trivially false).
+            RangeOfUnderlyingDomain::Constant(value) => self.assignments.post_predicate(
+                var.disequality_predicate(value),
+                Some(slot.reason_ref()),
+                self.notification_engine,
+            ),
+            RangeOfUnderlyingDomain::Empty => Ok(false),
+        };
 
         match modification_result {
             // None of the values were in the domain, so no trail entry refers to the slot and the
@@ -439,39 +425,6 @@ impl PropagationContext<'_> {
             }
         }
     }
-}
-
-/// Returns the underlying domain of `var` and the range of its values which corresponds to the
-/// values `start..=end` of `var`, if `var` is a domain or an affine view over a domain; otherwise
-/// (e.g., for constants), `None` is returned.
-fn range_of_underlying_domain<Var: IntegerVariable>(
-    var: &Var,
-    start: i32,
-    end: i32,
-) -> Option<(DomainId, i32, i32)> {
-    // For a domain (or an affine view over a domain), the values `start..=end` of `var`
-    // correspond to the values of the underlying domain which satisfy both of these
-    // predicates; one is a lower-bound and the other is an upper-bound predicate over the
-    // underlying domain (which are swapped if the view has a negative scale).
-    //
-    // For example:
-    // - For the domain `x`, these are `[x >= start]` and `[x <= end]`.
-    // - For `y = 2x + 1`, `start = 4`, and `end = 9`, these are `[x >= 2]` and `[x <= 4]`.
-    // - For `y = -x`, `start = -8`, and `end = -5`, these are `[x <= 8]` and `[x >= 5]`.
-    // - For a constant, these are trivially true or false predicates (i.e., no underlying domain).
-    let lower = var.lower_bound_predicate(start);
-    let upper = var.upper_bound_predicate(end);
-    match (lower.get_predicate_type(), upper.get_predicate_type()) {
-        (PredicateType::LowerBound, PredicateType::UpperBound) => {
-            Some((lower.get_right_hand_side(), upper.get_right_hand_side()))
-        }
-        (PredicateType::UpperBound, PredicateType::LowerBound) => {
-            Some((upper.get_right_hand_side(), lower.get_right_hand_side()))
-        }
-        _ => None,
-    }
-    .filter(|_| lower.get_domain() == upper.get_domain())
-    .map(|(range_start, range_end)| (lower.get_domain(), range_start, range_end))
 }
 
 pub(crate) fn build_reason(

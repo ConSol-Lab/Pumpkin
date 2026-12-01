@@ -9,6 +9,7 @@ use crate::engine::notifications::DomainEvent;
 use crate::engine::notifications::OpaqueDomainEvent;
 use crate::engine::notifications::Watchers;
 use crate::engine::predicates::predicate_constructor::PredicateConstructor;
+use crate::engine::variables::DomainId;
 use crate::predicates::Predicate;
 use crate::propagation::EventTarget;
 
@@ -68,4 +69,32 @@ pub trait IntegerVariable:
 
     /// Returns all of the holes in the domain
     fn get_holes(&self, assignments: &Assignments) -> impl Iterator<Item = i32>;
+
+    /// Returns which values of the underlying domain of this variable correspond to the values
+    /// `start..=end` of this variable; see [`RangeOfUnderlyingDomain`].
+    ///
+    /// For example:
+    /// - For the domain `x`, `start = 2`, and `end = 5`, this returns `Domain(x, 2, 5)`.
+    /// - For `y = 2x + 1`, `start = 4`, and `end = 9`, this returns `Domain(x, 2, 4)`.
+    /// - For `y = -x`, `start = -8`, and `end = -5`, this returns `Domain(x, 5, 8)`.
+    /// - For `y = 2x`, `start = 3`, and `end = 3`, this returns `Empty`.
+    /// - For the constant `4`, `start = 2`, and `end = 5`, this returns `Constant(4)`.
+    fn range_of_underlying_domain(&self, start: i32, end: i32) -> RangeOfUnderlyingDomain;
+}
+
+/// The values of the underlying domain of an [`IntegerVariable`] which correspond to a range of
+/// values `start..=end` of the variable (see [`IntegerVariable::range_of_underlying_domain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOfUnderlyingDomain {
+    /// The values `start..=end` of the variable correspond to the (non-empty) range
+    /// `range_start..=range_end` of the domain `domain_id`.
+    Domain {
+        domain_id: DomainId,
+        range_start: i32,
+        range_end: i32,
+    },
+    /// The variable is the constant `value`, which is in `start..=end`.
+    Constant(i32),
+    /// No value of the variable can be in `start..=end`.
+    Empty,
 }

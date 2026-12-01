@@ -13,6 +13,7 @@ use crate::engine::predicates::predicate::Predicate;
 use crate::engine::predicates::predicate_constructor::PredicateConstructor;
 use crate::engine::variables::DomainId;
 use crate::engine::variables::IntegerVariable;
+use crate::engine::variables::RangeOfUnderlyingDomain;
 use crate::math::num_ext::NumExt;
 use crate::propagation::EventDispatcher;
 use crate::propagation::EventTarget;
@@ -323,6 +324,33 @@ where
             .get_holes(assignments)
             .map(|value| self.map(value))
     }
+
+    fn range_of_underlying_domain(&self, start: i32, end: i32) -> RangeOfUnderlyingDomain {
+        // The values of `inner` which are mapped into `start..=end`; the rounding is inwards, and
+        // a negative scale swaps the order of the range (as for the bound predicates).
+        let (inner_start, inner_end) = if self.scale < 0 {
+            (
+                self.invert(end, Rounding::Up),
+                self.invert(start, Rounding::Down),
+            )
+        } else {
+            (
+                self.invert(start, Rounding::Up),
+                self.invert(end, Rounding::Down),
+            )
+        };
+
+        match self
+            .inner
+            .range_of_underlying_domain(inner_start, inner_end)
+        {
+            // The value of a constant is mapped to the value of this view.
+            RangeOfUnderlyingDomain::Constant(value) => {
+                RangeOfUnderlyingDomain::Constant(self.map(value))
+            }
+            range => range,
+        }
+    }
 }
 
 impl<View> TransformableVariable<AffineView<View>> for AffineView<View>
@@ -420,6 +448,49 @@ enum Rounding {
 mod tests {
     use super::*;
     use crate::predicate;
+
+    #[test]
+    fn range_of_underlying_domain_maps_range_back_to_inner_domain() {
+        let x = DomainId::new(0);
+        let domain = |range_start, range_end| RangeOfUnderlyingDomain::Domain {
+            domain_id: x,
+            range_start,
+            range_end,
+        };
+
+        assert_eq!(
+            x.scaled(2).offset(1).range_of_underlying_domain(4, 9),
+            domain(2, 4)
+        );
+        assert_eq!(
+            x.scaled(-1).range_of_underlying_domain(-8, -5),
+            domain(5, 8)
+        );
+        assert_eq!(
+            x.scaled(-3).offset(1).range_of_underlying_domain(-7, 5),
+            domain(-1, 2)
+        );
+        // No multiple of 2 is in [3, 3].
+        assert_eq!(
+            x.scaled(2).range_of_underlying_domain(3, 3),
+            RangeOfUnderlyingDomain::Empty
+        );
+
+        // The value of a constant is returned if it is in the range.
+        assert_eq!(
+            4.range_of_underlying_domain(2, 5),
+            RangeOfUnderlyingDomain::Constant(4)
+        );
+        assert_eq!(
+            4.range_of_underlying_domain(5, 8),
+            RangeOfUnderlyingDomain::Empty
+        );
+        // The value of a view over a constant is mapped to the value of the view.
+        assert_eq!(
+            AffineView::new(4, -2, 1).range_of_underlying_domain(-8, 0),
+            RangeOfUnderlyingDomain::Constant(-7)
+        );
+    }
 
     #[test]
     fn scaling_an_affine_view() {
