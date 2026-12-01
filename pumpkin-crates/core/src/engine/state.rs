@@ -1328,26 +1328,48 @@ impl State {
                 predicate!(domain <= upper_bound),
             ]),
             PredicateType::NotInInterval => {
-                let domain_lower_bound = self
+                // The bounds are taken from before the trail entry with which the interval
+                // predicate became true, together with the bound which that entry explicitly set
+                // (if any). A bound which was changed by the entry due to the values of the
+                // interval being holes cannot be used, since it would be explained using these
+                // values (and thus using the interval predicate), leading to a cycle.
+                let position_before = trail_position.saturating_sub(1);
+                let entry_predicate = self.assignments.get_trail_entry(trail_position).predicate;
+                let entry_value = entry_predicate.get_right_hand_side();
+
+                let mut domain_lower_bound = self
                     .assignments
-                    .get_lower_bound_at_trail_position(domain, trail_position);
-                let domain_upper_bound = self
+                    .get_lower_bound_at_trail_position(domain, position_before);
+                if entry_predicate.is_lower_bound_predicate()
+                    || entry_predicate.is_equality_predicate()
+                {
+                    domain_lower_bound = domain_lower_bound.max(entry_value);
+                }
+                let mut domain_upper_bound = self
                     .assignments
-                    .get_upper_bound_at_trail_position(domain, trail_position);
+                    .get_upper_bound_at_trail_position(domain, position_before);
+                if entry_predicate.is_upper_bound_predicate()
+                    || entry_predicate.is_equality_predicate()
+                {
+                    domain_upper_bound = domain_upper_bound.min(entry_value);
+                }
 
                 if domain_upper_bound < lower_bound {
                     reason_buffer.extend([predicate!(domain <= lower_bound - 1)]);
                 } else if domain_lower_bound > upper_bound {
                     reason_buffer.extend([predicate!(domain >= upper_bound + 1)]);
                 } else {
-                    // A bound within the interval would be a value of the interval which is in
-                    // the domain, so the interval lies strictly within the bounds and all of its
-                    // values are holes.
-                    pumpkin_assert_moderate!(
-                        domain_lower_bound < lower_bound && upper_bound < domain_upper_bound
-                    );
+                    // The values of the interval outside of the bounds are excluded by the bounds,
+                    // and the values within the bounds were removed before or by the trail entry.
+                    if domain_lower_bound > lower_bound {
+                        reason_buffer.extend([predicate!(domain >= domain_lower_bound)]);
+                    }
+                    if domain_upper_bound < upper_bound {
+                        reason_buffer.extend([predicate!(domain <= domain_upper_bound)]);
+                    }
                     reason_buffer.extend(
-                        (lower_bound..=upper_bound).map(|value| predicate!(domain != value)),
+                        (lower_bound.max(domain_lower_bound)..=upper_bound.min(domain_upper_bound))
+                            .map(|value| predicate!(domain != value)),
                     );
                 }
             }
@@ -1464,6 +1486,40 @@ mod tests {
         state.new_checkpoint();
         let _ = state.post(predicate!(x >= 8)).expect("no conflict");
         assert_eq!(reason_of(&mut state, not_in), vec![predicate!(x >= 7)]);
+
+        // The values of the interval are removed together with the lower-bound by one trail entry;
+        // the raised lower-bound cannot be used, since it is explained using the interval.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        let _ = state.post(predicate!(x >= 2)).expect("no conflict");
+        let _ = state
+            .assignments
+            .remove_range_from_domain(x, 2, 6, None, &mut state.notification_engine)
+            .expect("no conflict");
+        assert_eq!(
+            reason_of(&mut state, not_in),
+            (3..=6)
+                .map(|value| predicate!(x != value))
+                .collect::<Vec<_>>()
+        );
+
+        // A lower-bound within the interval is set, and raised above the interval since the
+        // remaining values of the interval are holes; only the lower-bound which was set is used.
+        let _ = state.restore_to(0);
+        state.new_checkpoint();
+        for value in 4..=6 {
+            let _ = state.post(predicate!(x != value)).expect("no conflict");
+        }
+        let _ = state.post(predicate!(x >= 4)).expect("no conflict");
+        assert_eq!(
+            reason_of(&mut state, not_in),
+            vec![
+                predicate!(x >= 4),
+                predicate!(x != 4),
+                predicate!(x != 5),
+                predicate!(x != 6),
+            ]
+        );
 
         // The domain lies within the interval.
         let _ = state.restore_to(0);
