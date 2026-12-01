@@ -330,18 +330,15 @@ impl Assignments {
             predicates.push(predicate![domain_id <= domain.upper_bound()]);
         }
 
-        // Add holes.
+        // Add holes, except the ones made at the root and the ones outside the bounds.
+        // Since a bound value cannot be in a hole, we can use '<' and '>'.
         for &(start, piece) in &self.domains[domain_id].holes {
             if piece.update_info.checkpoint == 0 {
                 continue;
             }
-            // Only record holes that are within the lower and upper bound,
-            // that are not root assignments.
-            // Since bound values cannot be in the holes,
-            // we can use '<' or '>'.
-            for hole in start..=piece.end {
-                if domain.lower_bound() < hole && hole < domain.upper_bound() {
-                    predicates.push(predicate![domain_id != hole]);
+            for removed_value in start..=piece.end {
+                if domain.lower_bound() < removed_value && removed_value < domain.upper_bound() {
+                    predicates.push(predicate![domain_id != removed_value]);
                 }
             }
         }
@@ -390,7 +387,7 @@ impl Assignments {
     }
 
     /// If the predicate is assigned true, returns the decision level and the trail position at
-    /// which it became true (using a single lookup). Otherwise returns None.
+    /// which it became true (using a single lookup); otherwise returns [`None`].
     pub(crate) fn get_checkpoint_and_trail_position(
         &self,
         predicate: &Predicate,
@@ -603,7 +600,7 @@ impl Assignments {
         let checkpoint = self.get_checkpoint();
         let domain = &mut self.domains[domain_id];
 
-        domain.remove_range(start, end, checkpoint, trail_position);
+        domain.remove_run(start, end, checkpoint, trail_position);
 
         let changed_lower_bound = domain.lower_bound().abs_diff(old_lower_bound) as u64;
         let changed_upper_bound = old_upper_bound.abs_diff(domain.upper_bound()) as u64;
@@ -622,14 +619,15 @@ impl Assignments {
 
     /// Removes the values `start..=end` from the domain of `domain_id`.
     ///
-    /// Values which are not in the domain are skipped: the remaining values are split into
-    /// maximal runs of consecutive values in the domain, and each run is removed using a single
-    /// trail entry, all sharing the provided `reason`. For example, if the domain is `[0, 10]`
-    /// with the hole `[4, 6]`, then removing `[2, 8]` removes the runs `[2, 3]` and `[7, 8]`.
+    /// Values which are not in the domain are skipped.
+    /// The other values form maximal runs of consecutive values in the domain.
+    /// Each run is removed with one trail entry, and all runs share the provided `reason`.
+    /// For example, if the domain is `[0, 10]` with the hole `[4, 6]`, then removing `[2, 8]`
+    /// removes the runs `[2, 3]` and `[7, 8]`.
     ///
-    /// If the removal results in an empty domain, then the last removed value is removed using
-    /// its own trail entry, such that the last trail entry is a disequality predicate for the last
-    /// value in the domain (as is the case when removing a single value).
+    /// If the domain becomes empty, then its last value is removed with a trail entry of its own.
+    /// The last trail entry is then the disequality predicate for that value, as when a single
+    /// value is removed.
     ///
     /// Returns whether any value was removed, or [`EmptyDomain`] if the domain became empty.
     pub(crate) fn remove_range_from_domain(
@@ -649,19 +647,18 @@ impl Assignments {
             return self.domains[domain_id].verify_consistency();
         }
 
-        // If all values in the domain are removed, then we remove the upper-bound separately
+        // If all values in the domain are removed, then the upper-bound is removed separately
         // (see the documentation of this method).
         let empties_domain = first == lower_bound_before && last == upper_bound_before;
-        let last_of_runs = if empties_domain { last - 1 } else { last };
+        let end_of_runs = if empties_domain { last - 1 } else { last };
 
         let mut removal_took_place = false;
-        let mut from = first;
+        let mut next_run_from = first;
         let mut piece_index =
             self.domains[domain_id].index_of_first_piece_ending_at_or_after(first);
 
-        // Next, we iteratively find the next runs that will be removed by the range.
         while let Some((run_start, run_end, index_after_run)) =
-            self.domains[domain_id].next_run_in_domain(from, last_of_runs, piece_index)
+            self.domains[domain_id].next_run_in_domain(next_run_from, end_of_runs, piece_index)
         {
             self.remove_run(domain_id, run_start, run_end, reason)?;
             removal_took_place = true;
@@ -675,7 +672,7 @@ impl Assignments {
                 "the removed run should be stored at the tracked index"
             );
             piece_index = index_after_run + 1;
-            from = run_end + 1;
+            next_run_from = run_end + 1;
         }
 
         if empties_domain {
@@ -1046,7 +1043,8 @@ struct PairDecisionLevelTrailPosition {
 }
 
 /// A piece of consecutive values `[start, end]` (both inclusive) which were removed from a domain
-/// at the same time; the start of the piece is the key in [`IntegerDomain::holes`].
+/// at the same time.
+/// The piece is stored in [`IntegerDomain::holes`] next to its first value `start`.
 #[derive(Clone, Copy, Debug)]
 struct HolePiece {
     /// The last value of the removed piece (inclusive).
@@ -1063,8 +1061,7 @@ struct BoundUpdateInfo {
 
 #[derive(Clone, Debug)]
 struct HoleUpdateInfo {
-    /// The first value of the removed piece (inclusive); this is the key of the piece in
-    /// [`IntegerDomain::holes`].
+    /// The first value of the removed piece (inclusive).
     start: i32,
     /// The last value of the removed piece (inclusive), i.e., the removed values are
     /// `start..=end`.
@@ -1091,14 +1088,13 @@ struct IntegerDomain {
     /// Auxiliary data structure to make it easy to check if a value is present or not.
     /// This is done to avoid going through 'hole_updates'.
     ///
-    /// Each entry is a piece of consecutive values which were removed by a single removal; it
-    /// consists of the first value of the piece and the [`HolePiece`] (containing the last value
-    /// of the piece and the decision level and trail position of the removal). The pieces are
-    /// disjoint, but pieces are not merged when they are adjacent, so that the time of removal is
-    /// known for every value.
+    /// Each entry is a piece of consecutive values removed by one trail entry.
+    /// It consists of the first value of the piece and the [`HolePiece`] with the rest.
+    /// The pieces are disjoint.
+    /// Adjacent pieces are not merged, so that the time of removal stays known for every value.
     ///
-    /// The entries are sorted by their first value, such that the piece containing a value can be
-    /// found using binary search.
+    /// The entries are sorted by their first value, so a binary search finds the piece containing
+    /// a value.
     holes: Vec<(i32, HolePiece)>,
     // Records the trail entry at which all of the root bounds are true
     initial_bounds_below_trail: usize,
@@ -1245,20 +1241,15 @@ impl IntegerDomain {
         self.holes.partition_point(|&(_, piece)| piece.end < value)
     }
 
-    /// Returns the start and the removed piece which contains `value`, if any.
+    /// Returns the removed piece which contains `value` together with its first value, if any.
     fn piece_containing(&self, value: i32) -> Option<(i32, HolePiece)> {
         let index = self.index_of_first_piece_after(value).checked_sub(1)?;
         let (piece_start, piece) = self.holes[index];
         (value <= piece.end).then_some((piece_start, piece))
     }
 
-    /// Returns the removed piece which contains `value`, if any.
-    fn hole_containing(&self, value: i32) -> Option<HolePiece> {
-        self.piece_containing(value).map(|(_, piece)| piece)
-    }
-
     fn is_hole(&self, value: i32) -> bool {
-        self.hole_containing(value).is_some()
+        self.piece_containing(value).is_some()
     }
 
     fn contains(&self, value: i32) -> bool {
@@ -1277,7 +1268,7 @@ impl IntegerDomain {
 
         // In case the hole is made at the given trail position or earlier,
         // the value is not in the domain.
-        if let Some(piece) = self.hole_containing(value)
+        if let Some((_, piece)) = self.piece_containing(value)
             && piece.update_info.trail_position <= trail_position
         {
             return false;
@@ -1298,14 +1289,14 @@ impl IntegerDomain {
             return false;
         }
 
-        self.remove_range(removed_value, removed_value, checkpoint, trail_position);
+        self.remove_run(removed_value, removed_value, checkpoint, trail_position);
         true
     }
 
     /// Removes the values `start..=end` from the domain as a single piece.
     ///
     /// All of these values should be in the domain.
-    fn remove_range(&mut self, start: i32, end: i32, checkpoint: usize, trail_position: usize) {
+    fn remove_run(&mut self, start: i32, end: i32, checkpoint: usize, trail_position: usize) {
         pumpkin_assert_moderate!(start <= end);
         pumpkin_assert_moderate!(self.lower_bound() <= start && end <= self.upper_bound());
         pumpkin_assert_moderate!(
@@ -1358,10 +1349,6 @@ impl IntegerDomain {
     }
 
     /// Returns whether any of the values `from..=to` is in the domain.
-    ///
-    /// The first value within the bounds is in the domain unless it is in a removed piece; in
-    /// that case, we go over the adjacent pieces which follow it until we find a gap between two
-    /// pieces (or pass the end of the range). Typically, this only requires a single binary search.
     fn contains_any_in_range(&self, from: i32, to: i32) -> bool {
         let first = from.max(self.lower_bound());
         let last = to.min(self.upper_bound());
@@ -1374,11 +1361,12 @@ impl IntegerDomain {
             return true;
         }
 
-        // The pieces are sorted and disjoint, so the only piece which can contain `first` is the
-        // last piece which starts at or before it. Starting from that piece, we skip over the
-        // pieces as long as they contain `candidate`, which is the smallest value from `first`
-        // onwards that is not in any of the pieces visited so far; each such piece directly
-        // follows the previous one.
+        // The value `first` is in the domain unless a removed piece contains it.
+        // The only piece which can contain `first` is the last piece starting at or before it,
+        // since the pieces are sorted and disjoint.
+        // From that piece on, we skip the adjacent pieces which contain `candidate`.
+        // After each skipped piece, `candidate` is the value directly after it.
+        // Typically, this needs a single binary search.
         let first_piece_to_check = self.index_of_first_piece_after(first).saturating_sub(1);
         let mut candidate = first;
         for &(piece_start, piece) in &self.holes[first_piece_to_check..] {
@@ -1392,15 +1380,16 @@ impl IntegerDomain {
         candidate <= last
     }
 
-    /// Returns the first run `[run_start, run_end]` of consecutive values in the domain within
-    /// `from..=to` (i.e., the values in `from..run_start` are all removed, and `run_end` is either
-    /// `to` or directly followed by a removed value), or `None` if there is no value of `from..=to`
-    /// in the domain.
+    /// Returns the first run `[run_start, run_end]` of consecutive values of the domain within
+    /// `from..=to`, or [`None`] if no value of `from..=to` is in the domain.
+    /// The values in `from..run_start` are removed, and `run_end` is `to` or directly precedes a
+    /// removed value.
     ///
-    /// Alongside the run, it returns the index of the first piece after the run (or
-    /// `self.holes.len()` if there is none). Removing the run inserts its piece at exactly this
-    /// index, so the next run can be found by calling this method with `from = run_end + 1` and
-    /// `piece_index` set to this index plus one, without looking up the pieces again.
+    /// With the run, it returns the index of the first piece after the run, or `self.holes.len()`
+    /// if there is none.
+    /// Removing the run inserts its piece at this index.
+    /// The next run is then found by passing `from = run_end + 1` and this index plus one as
+    /// `piece_index`, without a new binary search.
     ///
     /// The `piece_index` should be the index of the first piece which ends at or after `from` (see
     /// [`IntegerDomain::index_of_first_piece_ending_at_or_after`]).
@@ -1517,7 +1506,7 @@ impl IntegerDomain {
         // Jump over the removed pieces which contain the lower bound; note that pieces can be
         // adjacent, so this may jump over several pieces.
         while self.lower_bound() <= self.upper_bound()
-            && let Some(piece) = self.hole_containing(self.lower_bound())
+            && let Some((_, piece)) = self.piece_containing(self.lower_bound())
         {
             self.lower_bound_updates.last_mut().unwrap().bound = piece.end + 1;
         }
@@ -1677,7 +1666,7 @@ impl IntegerDomain {
                 // Check the explictly stored holes.
                 // If the value has been removed explicitly,
                 // then the stored time is the first time the value was removed.
-                if let Some(piece) = self.hole_containing(value) {
+                if let Some((_, piece)) = self.piece_containing(value) {
                     Some(piece.update_info)
                 } else {
                     // Otherwise, check the case when the lower/upper bound surpassed the value.
@@ -1801,7 +1790,7 @@ impl Iterator for IntegerDomainIterator<'_> {
         // If the current value is within the bounds, but is not in the domain,
         // jump over the removed pieces to the next non-hole value.
         while self.current_value <= self.domain.upper_bound()
-            && let Some(piece) = self.domain.hole_containing(self.current_value)
+            && let Some((_, piece)) = self.domain.piece_containing(self.current_value)
         {
             self.current_value = piece.end + 1;
         }

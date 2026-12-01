@@ -11,6 +11,8 @@ use pumpkin_core::predicates::PredicateIdGenerator;
 use pumpkin_core::propagation::PredicateId;
 use pumpkin_core::propagation::ReadDomains;
 use pumpkin_core::state::CurrentNogood;
+#[cfg(doc)]
+use pumpkin_core::state::State;
 use pumpkin_core::statistics::Statistic;
 use pumpkin_core::statistics::StatisticLogger;
 use pumpkin_core::statistics::moving_averages::MovingAverage;
@@ -91,7 +93,7 @@ impl WorkingNogood {
     /// Adds a predicate to the current working nogood which is from the current checkpoint.
     ///
     /// The `trail_position` is the trail position of the `predicate` (see
-    /// `State::trail_position`).
+    /// [`State::trail_position`]).
     fn add_predicate_current_checkpoint(
         &mut self,
         predicate: Predicate,
@@ -466,18 +468,18 @@ impl WorkingNogood {
     ) {
         // We look up the checkpoint and the trail position of the predicate once, since both are
         // used below.
-        let (dec_level, trail_position) = context
+        let (checkpoint, trail_position) = context
             .get_state()
             .checkpoint_and_trail_position(predicate)
             .unwrap_or_else(|| {
                 panic!(
                     "Expected predicate {predicate} to be assigned but bounds were ({}, {})",
                     context.lower_bound(&predicate.get_domain()),
-                    context.lower_bound(&predicate.get_domain()),
+                    context.upper_bound(&predicate.get_domain()),
                 )
             });
         // Ignore root level predicates.
-        if dec_level == 0 {
+        if checkpoint == 0 {
             context.explain_root_assignment(predicate);
 
             if self.iterative_minimisation {
@@ -492,7 +494,7 @@ impl WorkingNogood {
         // All-decision Learning
         // If the variables are not decisions then we want to potentially add them to the heap,
         // otherwise we add it to the decision predicates which have been discovered previously
-        else if mode.predicate_should_be_processed(predicate, dec_level, context) {
+        else if mode.predicate_should_be_processed(predicate, checkpoint, context) {
             let predicate_id = predicate_id_generator.get_id(predicate);
             // The first time we encounter the predicate, we initialise its value in the
             // heap.
@@ -767,7 +769,7 @@ impl WorkingNogood {
 /// should be resolved upon before the predicates which are explicitly on the trail.
 ///
 /// The `trail_position` should be the trail position of the provided [`Predicate`] (see
-/// `State::trail_position`); it is passed in to avoid looking it up again.
+/// [`State::trail_position`]); it is passed in to avoid looking it up again.
 pub(crate) fn get_heap_value(
     predicate: Predicate,
     trail_position: usize,

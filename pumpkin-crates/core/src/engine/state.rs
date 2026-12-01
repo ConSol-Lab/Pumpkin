@@ -313,11 +313,14 @@ impl State {
     ///
     /// This is the same as [`State::is_on_trail`], but it avoids looking up the trail position
     /// again if it is already known.
+    ///
+    /// # Panics
+    /// If `trail_position` is not a position on the trail.
     pub fn is_on_trail_at(&self, predicate: Predicate, trail_position: usize) -> bool {
         self.assignments.trail[trail_position].covers(predicate)
     }
 
-    /// Returns whether the trail position of the provided [`Predicate`].
+    /// Returns the trail position of the provided [`Predicate`], or [`None`] if it is not true.
     pub fn trail_position(&self, predicate: Predicate) -> Option<usize> {
         self.assignments.get_trail_position(&predicate)
     }
@@ -902,7 +905,8 @@ impl State {
     /// All the predicates appended to the `reason_buffer` will evaluate to `true`. The buffer
     /// is _not_ cleared before predicates are appended.
     ///
-    /// If the provided predicate is not true, then this method will panic.
+    /// # Panics
+    /// If the provided predicate is not true.
     pub fn get_propagation_reason(
         &mut self,
         predicate: Predicate,
@@ -918,8 +922,12 @@ impl State {
     }
 
     /// The same as [`State::get_propagation_reason`], given that `trail_position` is the trail
-    /// position of the provided [`Predicate`] (see [`State::trail_position`]); this avoids looking
-    /// up the trail position again if it is already known (e.g., during conflict analysis).
+    /// position of the provided [`Predicate`] (see [`State::trail_position`]).
+    /// This avoids looking up a trail position that is already known, e.g., during conflict
+    /// analysis.
+    ///
+    /// # Panics
+    /// If `trail_position` is not a position on the trail.
     pub fn get_propagation_reason_at(
         &mut self,
         predicate: Predicate,
@@ -1164,9 +1172,11 @@ impl State {
                     // hole, there must be some other reason for that to happen, which we would
                     // find earlier.
                     //
-                    // If the trail entry removed a range of values `not_equal_constant..=end`,
-                    // then the upper bound was lowered below `not_equal_constant`, so any
-                    // upper-bound smaller than `end` became true at this trail entry.
+                    // If the trail entry removed the values
+                    // `not_equal_constant..=last_removed_value`, then it lowered the upper bound
+                    // below `not_equal_constant`.
+                    // Any upper-bound below `last_removed_value` then became true at this trail
+                    // entry.
                     let last_removed_value = trail_entry.range_end.unwrap_or(not_equal_constant);
                     pumpkin_assert_simple!(input_upper_bound < last_removed_value);
 
@@ -1295,7 +1305,7 @@ mod tests {
         let y = state.new_interval_variable(0, 10, None);
         let x = state.new_interval_variable(0, 10, None);
 
-        let tag = state.new_constraint_tag();
+        let constraint_tag = state.new_constraint_tag();
         let slot = state.reason_store.new_slot();
         let removed = state
             .assignments
@@ -1310,24 +1320,33 @@ mod tests {
         assert!(removed);
         let _ = slot.populate(
             PropagatorId::create_from_index(0),
-            StoredReason::Eager(conjunction!([y >= 5]), InferenceCode::new(tag, TestLabel)),
+            StoredReason::Eager(
+                conjunction!([y >= 5]),
+                InferenceCode::new(constraint_tag, TestLabel),
+            ),
         );
 
         // A value inside the range is explicitly on the trail, with the reason of the range.
         assert!(state.is_on_trail(predicate!(x != 2)));
-        let mut buffer = vec![];
-        let inference_code =
-            state.get_propagation_reason(predicate!(x != 2), &mut buffer, CurrentNogood::empty());
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x != 2),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
         assert!(inference_code.is_some());
-        assert_eq!(buffer, vec![predicate!(y >= 5)]);
+        assert_eq!(reason_buffer, vec![predicate!(y >= 5)]);
 
         // The lower-bound which was raised by the range is explained using the last removed
         // value.
-        let mut buffer = vec![];
-        let inference_code =
-            state.get_propagation_reason(predicate!(x >= 4), &mut buffer, CurrentNogood::empty());
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x >= 4),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
         assert!(inference_code.is_none());
-        assert_eq!(buffer, vec![predicate!(x >= 3), predicate!(x != 3)]);
+        assert_eq!(reason_buffer, vec![predicate!(x >= 3), predicate!(x != 3)]);
     }
 
     #[test]
@@ -1335,7 +1354,7 @@ mod tests {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
 
-        let tag = state.new_constraint_tag();
+        let constraint_tag = state.new_constraint_tag();
         let slot = state.reason_store.new_slot();
         let removed = state
             .assignments
@@ -1350,24 +1369,30 @@ mod tests {
         assert!(removed);
         let _ = slot.populate(
             PropagatorId::create_from_index(0),
-            StoredReason::Eager(conjunction!(), InferenceCode::new(tag, TestLabel)),
+            StoredReason::Eager(
+                conjunction!(),
+                InferenceCode::new(constraint_tag, TestLabel),
+            ),
         );
 
         // The range [7, 10] lowered the upper-bound to 6; an upper-bound within the range is
         // explained using the next removed value.
-        let mut buffer = vec![];
-        let inference_code =
-            state.get_propagation_reason(predicate!(x <= 8), &mut buffer, CurrentNogood::empty());
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x <= 8),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
         assert!(inference_code.is_none());
-        assert_eq!(buffer, vec![predicate!(x <= 9), predicate!(x != 9)]);
+        assert_eq!(reason_buffer, vec![predicate!(x <= 9), predicate!(x != 9)]);
     }
 
     #[test]
     fn remove_range_of_view_removes_range_of_underlying_domain() {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
-        let tag = state.new_constraint_tag();
-        let inference_code = InferenceCode::new(tag, TestLabel);
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = InferenceCode::new(constraint_tag, TestLabel);
         let num_trail_entries = state.assignments.num_trail_entries();
 
         let mut context = PropagationContext::new(

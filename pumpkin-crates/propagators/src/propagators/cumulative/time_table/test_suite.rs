@@ -442,23 +442,28 @@ fn propagator_propagates_holes_in_chunks_with_pointwise_explanations<P: TimeTabl
 
     // The profile [10, 14] removes the start times [7, 14] of s2; the chunk [7, 10] is explained
     // by the time-point 10 of the profile.
-    for removed in 7..=10 {
-        assert!(!state.contains(s2, removed));
+    for start_time in 7..=10 {
+        assert!(!state.contains(s2, start_time));
         assert_eq!(
             conjunction!([s1 >= 6] & [s1 <= 10]),
-            reason_for(&mut state, predicate!(s2 != removed))
+            reason_for(&mut state, predicate!(s2 != start_time))
         );
     }
-    for removed in 11..=14 {
-        assert!(!state.contains(s2, removed));
-        let expected = match P::STRATEGY {
-            // Every time-point is a separate profile, and the start time `removed` is first removed
-            // by the profile at the time-point `removed`
-            TimeTableStrategy::PerPoint => conjunction!([s1 >= removed - 4] & [s1 <= removed]),
-            // The chunk [11, 14] is explained by the time-point 14 of the profile
+    for start_time in 11..=14 {
+        assert!(!state.contains(s2, start_time));
+        let expected_reason = match P::STRATEGY {
+            // Every time-point is a separate profile, and the profile at the time-point
+            // `start_time` is the first to remove the start time `start_time`.
+            TimeTableStrategy::PerPoint => {
+                conjunction!([s1 >= start_time - 4] & [s1 <= start_time])
+            }
+            // The chunk [11, 14] is explained by the time-point 14 of the profile.
             TimeTableStrategy::OverInterval => conjunction!([s1 >= 10] & [s1 <= 14]),
         };
-        assert_eq!(expected, reason_for(&mut state, predicate!(s2 != removed)));
+        assert_eq!(
+            expected_reason,
+            reason_for(&mut state, predicate!(s2 != start_time))
+        );
     }
 }
 

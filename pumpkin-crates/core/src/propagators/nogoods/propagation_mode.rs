@@ -78,10 +78,10 @@ impl PropagationMode {
                 // In the case of CPIP nogoods, we split into cases dependent on the state of the
                 // predicate which we are processing and on whether it reasons over the same domain
                 // as the predicate for which we are finding a new watcher.
-                let value = context.evaluate_predicate_id(nogood_predicates[index]);
+                let truth_value = context.evaluate_predicate_id(nogood_predicates[index]);
 
                 // A satisfied predicate can never be a new watcher, regardless of its domain.
-                if value == Some(true) {
+                if truth_value == Some(true) {
                     return WatcherProcessingStatus::Continue;
                 }
 
@@ -92,13 +92,13 @@ impl PropagationMode {
                     // If the predicate is unassigned or falsified and does not reason over the
                     // same domain as the 0-th predicate, then we have found a new watch.
                     WatcherProcessingStatus::FoundNewWatch
-                } else if value == Some(false) {
+                } else if truth_value == Some(false) {
                     // Otherwise, we have found a falsified predicate over the same domain, and we
                     // need to update the zero-th predicate with this predicate.
                     WatcherProcessingStatus::FalsifiedZeroth
                 } else {
-                    // The predicate is unassigned and reasons over the same domain, which is
-                    // required in case extended nogood propagation takes place.
+                    // The predicate is unassigned and reasons over the same domain, so extended
+                    // nogood propagation needs it in the description of the domain.
                     domain_description
                         .add_unassigned_predicate(nogood_predicates[index], predicate);
                     WatcherProcessingStatus::Continue

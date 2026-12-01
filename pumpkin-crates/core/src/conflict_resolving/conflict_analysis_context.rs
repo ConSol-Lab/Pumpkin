@@ -410,8 +410,7 @@ impl ConflictAnalysisContext<'_> {
         );
 
         if let Some(ref ic) = inference_code {
-            let trail_index = trail_position;
-            let trail_entry = state.assignments.get_trail_entry(trail_index);
+            let trail_entry = state.assignments.get_trail_entry(trail_position);
             let Some(reason_ref) = trail_entry.reason else {
                 return inference_code;
             };

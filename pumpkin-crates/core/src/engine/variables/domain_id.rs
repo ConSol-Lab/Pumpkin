@@ -197,8 +197,8 @@ impl IntegerVariable for DomainId {
         if start <= end {
             RangeOfUnderlyingDomain::Domain {
                 domain_id: *self,
-                range_start: start,
-                range_end: end,
+                start,
+                end,
             }
         } else {
             RangeOfUnderlyingDomain::Empty

@@ -452,23 +452,23 @@ mod tests {
     #[test]
     fn range_of_underlying_domain_maps_range_back_to_inner_domain() {
         let x = DomainId::new(0);
-        let domain = |range_start, range_end| RangeOfUnderlyingDomain::Domain {
+        let range_of_x = |start, end| RangeOfUnderlyingDomain::Domain {
             domain_id: x,
-            range_start,
-            range_end,
+            start,
+            end,
         };
 
         assert_eq!(
             x.scaled(2).offset(1).range_of_underlying_domain(4, 9),
-            domain(2, 4)
+            range_of_x(2, 4)
         );
         assert_eq!(
             x.scaled(-1).range_of_underlying_domain(-8, -5),
-            domain(5, 8)
+            range_of_x(5, 8)
         );
         assert_eq!(
             x.scaled(-3).offset(1).range_of_underlying_domain(-7, 5),
-            domain(-1, 2)
+            range_of_x(-1, 2)
         );
         // No multiple of 2 is in [3, 3].
         assert_eq!(
