@@ -322,7 +322,7 @@ impl NotificationEngine {
         // on self
         let mut events = std::mem::take(&mut self.events);
 
-        self.predicate_notifier.start_notification_round();
+        self.update_interval_predicates(assignments);
         for (event, domain) in events.drain() {
             // First we notify the predicate_notifier that a domain has been updated
             self.predicate_notifier
@@ -438,6 +438,21 @@ impl NotificationEngine {
         }
     }
 
+    /// Updates the tracked interval predicates using the trail entries which have not been
+    /// notified yet (see [`PredicateNotifier::update_interval_predicates`]).
+    fn update_interval_predicates(&mut self, assignments: &Assignments) {
+        // If the index lies beyond the trail (which only happens in tests), then all trail
+        // entries are used; using an entry more than once does not change the result.
+        let first_trail_index = if self.last_notified_trail_index <= assignments.num_trail_entries()
+        {
+            self.last_notified_trail_index
+        } else {
+            0
+        };
+        self.predicate_notifier
+            .update_interval_predicates(assignments, first_trail_index);
+    }
+
     pub(crate) fn update_last_notified_index(&mut self, assignments: &Assignments) {
         self.last_notified_trail_index = assignments.num_trail_entries();
     }
@@ -471,7 +486,7 @@ impl NotificationEngine {
         propagator_queue: &mut PropagatorQueue,
     ) {
         // Collect so that we can pass the assignments to the methods within the loop
-        self.predicate_notifier.start_notification_round();
+        self.update_interval_predicates(assignments);
         for (event, domain) in self.events.drain().collect::<Vec<_>>() {
             // First we notify the predicate_notifier that a domain has been updated
             self.predicate_notifier

@@ -525,6 +525,43 @@ impl Assignments {
         self.domains[domain_id].first_value_in_range(start, end)
     }
 
+    /// Returns a value in `[start, end]` which was removed by the trail entry with which the last
+    /// remaining value of `[start, end]` was removed from the domain of `domain_id`, or `None` if
+    /// a value of `[start, end]` is in the domain.
+    ///
+    /// The value is in the domain again after backtracking to before that trail entry, i.e.,
+    /// whenever `[x not in [start, end]]` is no longer true.
+    pub(crate) fn value_in_range_removed_last(
+        &self,
+        domain_id: DomainId,
+        start: i32,
+        end: i32,
+    ) -> Option<i32> {
+        let trail_position = self.domains[domain_id]
+            .removal_info_of_range(start, end)?
+            .trail_position;
+        // The values removed by an entry which removes values are exactly the piece(s) which it
+        // created; the ranges of a bound can contain values which were removed before (as
+        // pieces), and the other values in them were removed by the entry.
+        let entry = &self.trail[trail_position];
+        let (first_range, second_range) = entry.removed_ranges();
+        let value = std::iter::once(first_range).chain(second_range).find_map(
+            |(removed_start, removed_end)| {
+                let (from, to) = (removed_start.max(start), removed_end.min(end));
+                if entry.predicate.is_not_equal_predicate() {
+                    (from <= to).then_some(from)
+                } else {
+                    self.domains[domain_id].first_value_not_in_piece(from, to)
+                }
+            },
+        );
+        pumpkin_assert_simple!(
+            value.is_some(),
+            "the trail entry which removed the last value of [{start}, {end}] removed a value in it"
+        );
+        value
+    }
+
     pub(crate) fn is_value_in_domain_at_trail_position(
         &self,
         domain_id: DomainId,
@@ -1266,6 +1303,28 @@ impl ConstraintProgrammingTrailEntry {
                 .contains(&predicate.get_right_hand_side())
     }
 
+    /// Returns the (at most two) ranges of values which were removed from the domain by this trail
+    /// entry, as `(start, end)` pairs which may be empty (`start > end`).
+    ///
+    /// For a bound, this is the range between the old and the new bound, which can contain values
+    /// which were removed before (as holes). When a bound moves past values which were already
+    /// removed beyond the new bound, these values are not included.
+    pub(crate) fn removed_ranges(&self) -> ((i32, i32), Option<(i32, i32)>) {
+        let value = self.predicate.get_right_hand_side();
+        match self.predicate.get_predicate_type() {
+            PredicateType::LowerBound => ((self.old_lower_bound, value - 1), None),
+            PredicateType::UpperBound => ((value + 1, self.old_upper_bound), None),
+            PredicateType::Equal => (
+                (self.old_lower_bound, value - 1),
+                Some((value + 1, self.old_upper_bound)),
+            ),
+            PredicateType::NotEqual => ((value, self.range_end.unwrap_or(value)), None),
+            PredicateType::NotInInterval | PredicateType::InInterval => {
+                unreachable!("the predicate of a trail entry is not an interval predicate")
+            }
+        }
+    }
+
     /// Returns the predicates which were explicitly set to true by this trail entry; this is
     /// [`ConstraintProgrammingTrailEntry::predicate`], or a disequality predicate for every
     /// removed value if this entry removed several values at once.
@@ -1542,6 +1601,19 @@ impl IntegerDomain {
         }
 
         latest
+    }
+
+    /// Returns the smallest value in `from..=to` which is not in a piece of removed values, if
+    /// any; note that such a value is not necessarily in the domain (it can be out of bounds).
+    fn first_value_not_in_piece(&self, from: i32, to: i32) -> Option<i32> {
+        let mut value = from;
+        while value <= to {
+            match self.hole_containing(value) {
+                Some(piece) => value = piece.end + 1,
+                None => return Some(value),
+            }
+        }
+        None
     }
 
     /// Returns the removed piece which contains `value`, if any.
