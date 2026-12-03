@@ -271,12 +271,12 @@ mod tests {
             annotations: vec![],
         });
 
-        let ast = ast_builder.build().expect("valid ast");
+        let mut ast = ast_builder.build().expect("valid ast");
         let mut solver = Solver::default();
         let mut context = CompilationContext::new(&mut solver);
         let options = FlatZincOptions::default();
 
-        super::super::reserve_constraint_tags::run(&ast, &mut context)
+        super::super::reserve_constraint_tags::run(&mut ast, &mut context)
             .expect("step should not fail");
         super::super::prepare_variables::run(&ast, &mut context).expect("step should not fail");
         run(&ast, &mut context, &options).expect("step should not fail");
@@ -320,7 +320,7 @@ mod tests {
             annotations: vec![],
         });
 
-        let ast = ast_builder.build().expect("valid ast");
+        let mut ast = ast_builder.build().expect("valid ast");
         let mut solver = Solver::default();
         let mut context = CompilationContext::new(&mut solver);
         let options = FlatZincOptions {
@@ -328,7 +328,7 @@ mod tests {
             ..Default::default()
         };
 
-        super::super::reserve_constraint_tags::run(&ast, &mut context)
+        super::super::reserve_constraint_tags::run(&mut ast, &mut context)
             .expect("step should not fail");
         super::super::prepare_variables::run(&ast, &mut context).expect("step should not fail");
         run(&ast, &mut context, &options).expect("step should not fail");
