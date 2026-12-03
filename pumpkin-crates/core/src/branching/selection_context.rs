@@ -85,6 +85,6 @@ impl<'a> SelectionContext<'a> {
 
     /// Returns a [`Solution`] containing the values which are currently assigned.
     pub fn solution(&self) -> Solution {
-        Solution::from(self.state.assignments.clone_without_trail())
+        Solution::from(self.state.assignments.clone())
     }
 }

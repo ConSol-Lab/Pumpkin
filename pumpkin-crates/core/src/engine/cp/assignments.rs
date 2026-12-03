@@ -219,21 +219,6 @@ impl Assignments {
         new_assignment
     }
 
-    /// Returns a copy of `self` without the trail.
-    ///
-    /// The copy answers every query that the domains answer by themselves, such as
-    /// [`Self::get_assigned_value`], [`Self::evaluate_predicate`] and the queries at a trail
-    /// position.
-    /// A query that reads the trail, such as [`Self::get_trail_entry`], panics on the copy.
-    pub(crate) fn clone_without_trail(&self) -> Assignments {
-        Assignments {
-            trail: Default::default(),
-            bounds: self.bounds.clone(),
-            domains: self.domains.clone(),
-            pruned_values: self.pruned_values,
-        }
-    }
-
     pub(crate) fn is_initial_bound(&self, predicate: Predicate) -> bool {
         let domain_id = predicate.get_domain();
 
@@ -1488,28 +1473,6 @@ impl Iterator for IntegerDomainIterator<'_> {
 mod tests {
     use super::*;
     use crate::engine::notifications::DomainEvent;
-
-    #[test]
-    fn clone_without_trail_keeps_the_domains() {
-        let mut notification_engine = NotificationEngine::test_default();
-        let mut assignments = Assignments::default();
-        let x = assignments.grow(1, 10);
-        notification_engine.grow();
-
-        assignments.new_checkpoint();
-        for predicate in [predicate!(x != 1), predicate!(x != 5)] {
-            let _ = assignments
-                .post_predicate(predicate, None, &mut notification_engine)
-                .expect("non-empty domain");
-        }
-
-        let copy = assignments.clone_without_trail();
-
-        assert_eq!(copy.get_lower_bound(x), 2);
-        assert_eq!(copy.get_upper_bound(x), 10);
-        assert!(!copy.is_value_in_domain(x, 5));
-        assert_eq!(copy.num_trail_entries(), 0);
-    }
 
     #[test]
     fn jump_in_bound_change_lower_and_upper_bound_event_backtrack() {

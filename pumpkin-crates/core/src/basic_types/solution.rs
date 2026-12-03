@@ -86,9 +86,8 @@ impl From<Assignments> for Solution {
 }
 
 impl From<SolutionReference<'_>> for Solution {
-    /// Copies the domains of the solution, without the trail.
     fn from(value: SolutionReference) -> Self {
-        value.assignments.clone_without_trail().into()
+        value.assignments.clone().into()
     }
 }
 
