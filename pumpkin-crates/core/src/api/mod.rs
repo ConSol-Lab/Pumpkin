@@ -55,6 +55,7 @@ pub mod variables {
     pub use crate::engine::variables::DomainId;
     pub use crate::engine::variables::IntegerVariable;
     pub use crate::engine::variables::Literal;
+    pub use crate::engine::variables::RangeOfUnderlyingDomain;
     pub use crate::engine::variables::TransformableVariable;
 }
 

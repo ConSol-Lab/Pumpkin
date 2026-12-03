@@ -7,6 +7,7 @@ use pumpkin_checking::VariableState;
 
 use super::DomainId;
 use super::IntegerVariable;
+use super::RangeOfUnderlyingDomain;
 use super::TransformableVariable;
 use crate::engine::Assignments;
 use crate::engine::notifications::DomainEvent;
@@ -201,6 +202,10 @@ impl IntegerVariable for Literal {
 
     fn get_holes(&self, assignments: &Assignments) -> impl Iterator<Item = i32> {
         self.integer_variable.get_holes(assignments)
+    }
+
+    fn range_of_underlying_domain(&self, start: i32, end: i32) -> RangeOfUnderlyingDomain {
+        self.integer_variable.range_of_underlying_domain(start, end)
     }
 }
 

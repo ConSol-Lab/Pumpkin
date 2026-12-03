@@ -82,6 +82,9 @@ pub struct NogoodPropagator {
     bumped_nogoods: Vec<NogoodId>,
     /// Used to return lazy reasons
     temp_nogood_reason: Vec<Predicate>,
+    /// The unassigned predicates over the domain of the 0-th predicate of the nogood that is being
+    /// propagated by extended nogood propagation; the buffer is reused for every nogood.
+    domain_description: DomainDescription,
     /// The handle of this instance inside the solver.
     ///
     /// Used during nogood cleanup. A nogood can only be removed if it is not propagated in the
@@ -191,6 +194,7 @@ impl PropagatorConstructor for NogoodPropagatorConstructor {
             lbd_helper: Default::default(),
             bumped_nogoods: Default::default(),
             temp_nogood_reason: Default::default(),
+            domain_description: Default::default(),
             propagation_mode: self.propagation_mode,
             semantic_minimiser: Default::default(),
             priority: self.priority,
@@ -320,8 +324,11 @@ impl Propagator for NogoodPropagator {
         pumpkin_assert_moderate!(self.debug_is_properly_watched());
         pumpkin_assert_moderate!(self.debug_is_properly_registered(&context));
 
-        self.propagation_buffer
-            .propagate_buffer(&mut context, &mut self.statistics)?;
+        self.propagation_buffer.propagate_buffer(
+            &mut context,
+            &mut self.statistics,
+            &mut self.domain_description,
+        )?;
 
         // First we perform nogood management to ensure that the database does not grow excessively
         // large with "bad" nogoods
@@ -401,6 +408,10 @@ impl Propagator for NogoodPropagator {
                 // that once).
                 let mut falsified_zeroth = None;
 
+                // Extended nogood propagation describes the domain of the 0-th predicate while it
+                // looks for a new watcher.
+                self.domain_description.reset();
+
                 // We start from the index of the last-traversed watcher and circle around after
                 // reaching the end of the nogood to ensure that all possible watcher are
                 // considered.
@@ -412,6 +423,7 @@ impl Propagator for NogoodPropagator {
                         &mut context,
                         nogood_predicates,
                         i,
+                        &mut self.domain_description,
                     ) {
                         WatcherProcessingStatus::Continue => continue,
                         WatcherProcessingStatus::FoundNewWatch => {
@@ -485,13 +497,32 @@ impl Propagator for NogoodPropagator {
                 }
 
                 // Now we perform the propagation
-                self.propagation_mode.perform_propagation(
-                    &mut context,
-                    nogood_predicates,
-                    &self.inference_codes[nogood_index],
-                    watcher.nogood_id,
-                    &mut self.statistics,
-                )?;
+                match self.propagation_mode {
+                    PropagationMode::ExtendedNogoodPropagation => {
+                        // The search for a new watcher has visited all predicates except the
+                        // watched ones; hence, we only need to add those to the description.
+                        self.domain_description
+                            .complete_with_watched_predicates(&mut context, nogood_predicates);
+                        Self::propagate_domain_description(
+                            &mut context,
+                            nogood_predicates,
+                            &self.inference_codes[nogood_index],
+                            &mut self.statistics,
+                            Some(watcher.nogood_id),
+                            &self.domain_description,
+                        )?;
+                    }
+                    PropagationMode::UnitPropagation => {
+                        self.propagation_mode.perform_propagation(
+                            &mut context,
+                            nogood_predicates,
+                            &self.inference_codes[nogood_index],
+                            watcher.nogood_id,
+                            &mut self.statistics,
+                            &mut self.domain_description,
+                        )?;
+                    }
+                }
 
                 index += 1;
             }
@@ -690,10 +721,6 @@ impl NogoodPropagator {
     /// For this nogood to be satisfied, we can see that [x <= 5] \/ [x >= 16] \/ [x == 12].
     /// Based on this reasoning, we can remove the values {6, 7, 8, 9, 10, 11, 13, 14, 15} from the
     /// domain of `x`.
-    #[allow(
-        clippy::filter_map_bool_then,
-        reason = "Otherwise leads to borrow issues."
-    )]
     pub(crate) fn extended_nogood_propagation(
         context: &mut PropagationContext,
         nogood: &[PredicateId],
@@ -701,26 +728,59 @@ impl NogoodPropagator {
         inference_code: &InferenceCode,
         statistics: &mut NogoodPropagatorStatistics,
         nogood_id: Option<NogoodId>,
+        domain_description: &mut DomainDescription,
+    ) -> Result<(), Conflict> {
+        // A nogood with a falsified predicate is satisfied, so nothing can be propagated.
+        if !domain_description.try_describe(context, nogood, propagated_domain) {
+            statistics
+                .extended_propagation_statistics
+                .num_extended_propagation_calls += 1;
+            return Ok(());
+        }
+
+        Self::propagate_domain_description(
+            context,
+            nogood,
+            inference_code,
+            statistics,
+            nogood_id,
+            domain_description,
+        )
+    }
+
+    /// Performs extended nogood propagation based on the provided [`DomainDescription`] of the
+    /// unassigned predicates in the nogood; see [`NogoodPropagator::extended_nogood_propagation`].
+    ///
+    /// It is assumed that no predicate in the nogood is falsified, that all predicates over other
+    /// domains than the described one are satisfied, and that the description is complete.
+    #[allow(
+        clippy::filter_map_bool_then,
+        reason = "Otherwise leads to borrow issues."
+    )]
+    fn propagate_domain_description(
+        context: &mut PropagationContext,
+        nogood: &[PredicateId],
+        inference_code: &InferenceCode,
+        statistics: &mut NogoodPropagatorStatistics,
+        nogood_id: Option<NogoodId>,
+        domain_description: &DomainDescription,
     ) -> Result<(), Conflict> {
         statistics
             .extended_propagation_statistics
             .num_extended_propagation_calls += 1;
 
-        let (
-            exceptions,
-            lower_bound,
-            upper_bound,
-            num_describing_domain,
+        let DomainDescription {
+            described_domain,
+            lower_bound_predicate,
+            upper_bound_predicate,
+            ref exceptions,
+            num_describing_predicates,
             last_describing_predicate_id,
-            is_falsified,
-        ) = get_domain_info(context, nogood, propagated_domain);
+        } = *domain_description;
+        let propagated_domain =
+            described_domain.expect("Expected the described domain to be known");
 
-        if is_falsified {
-            // The nogood is already falsified
-            return Ok(());
-        }
-
-        if num_describing_domain == 0 {
+        if num_describing_predicates == 0 {
             // We could not find another watcher (i.e., all predicats over other variables are
             // satisfied). However, we could not find a predicate in the nogood which is over
             // `propgating_domain` *and* unsatisfied.
@@ -743,14 +803,16 @@ impl NogoodPropagator {
         statistics
             .extended_propagation_statistics
             .average_num_predicates_describing_domain_when_propagating_extended
-            .add_term(num_describing_domain);
+            .add_term(num_describing_predicates);
 
         // We perform the standard unit propagation if possible
         //
         // TODO: Could use a lazy explanation here
-        if num_describing_domain == 1 {
+        if num_describing_predicates == 1 {
             statistics.num_unit_propagations += 1;
 
+            let last_describing_predicate_id =
+                last_describing_predicate_id.expect("Expected a predicate describing the domain");
             let last_describing_predicate = context.get_predicate(last_describing_predicate_id);
 
             let reason = if let Some(nogood_id) = nogood_id {
@@ -781,20 +843,10 @@ impl NogoodPropagator {
                 .map_err(|e| e.into());
         }
 
-        // Now we get the minimum and maximum exception values for propagation
-        let (min_exception, max_exception) =
-            exceptions
-                .iter()
-                .fold((None, None), |(min_exception, max_exception), exception| {
-                    (
-                        min_exception.map_or(Some(*exception), |min_exception: i32| {
-                            Some(min_exception.min(*exception))
-                        }),
-                        max_exception.map_or(Some(*exception), |max_exception: i32| {
-                            Some(max_exception.max(*exception))
-                        }),
-                    )
-                });
+        // Now we get the minimum and maximum exception values for propagation; note that the
+        // exceptions are sorted.
+        let min_exception = exceptions.first().copied();
+        let max_exception = exceptions.last().copied();
 
         // Now we propagate our nogood
         //
@@ -803,7 +855,7 @@ impl NogoodPropagator {
         //
         // If there is no such predicate in the nogood then there must be one or more holes, and we
         // store the minimum value of this.
-        let lb = lower_bound.map_or_else(
+        let lb = lower_bound_predicate.map_or_else(
             || min_exception.unwrap(),
             |predicate| predicate.get_right_hand_side(),
         );
@@ -813,7 +865,7 @@ impl NogoodPropagator {
         //
         // If there is no such predicate in the nogood then there must be one or more holes, and we
         // store the maximum value of this.
-        let ub = upper_bound.map_or_else(
+        let ub = upper_bound_predicate.map_or_else(
             || max_exception.unwrap(),
             |predicate| predicate.get_right_hand_side(),
         );
@@ -823,12 +875,12 @@ impl NogoodPropagator {
         let mut propagated = false;
 
         // Now we check whether we can do any bound propagation
-        if upper_bound.is_none() {
+        if upper_bound_predicate.is_none() {
             pumpkin_assert_simple!(
                 exceptions.len() > 1
                     || (!exceptions.is_empty()
-                        && lower_bound.is_some()
-                        && ub > lower_bound.unwrap().get_right_hand_side()),
+                        && lower_bound_predicate.is_some()
+                        && ub > lower_bound_predicate.unwrap().get_right_hand_side()),
             );
             // First, if there is no upper-bound predicate ([x <= v]), then we can propagate the
             // upper-bound based on the lower-bound predicate and/or the inequality predicates (note
@@ -900,7 +952,7 @@ impl NogoodPropagator {
             }
         }
 
-        if lower_bound.is_none() {
+        if lower_bound_predicate.is_none() {
             // First, if there is no lower-bound predicate ([x >= v]), then we can propagate the
             // lower-bound based on the upper-bound predicate and/or the inequality predicates (note
             // that there must be one or more holes due to semantic minimisation and unit
@@ -1005,49 +1057,78 @@ impl NogoodPropagator {
         //   upper-bound of the range to start iterating over.
         //
         //
-        // Hence, we iterate over the range that we have created, removing the values while *not*
-        // removing the values for which there is an inequality predicate.
+        // Hence, we remove the values in the range that we have created, while *not* removing the
+        // values for which there is an inequality predicate (the exceptions). Every gap between
+        // two consecutive exceptions is removed as a single range; the values in a gap which are
+        // not in the domain anymore are skipped.
+        //
+        // Since the exceptions are sorted and contain no duplicates (see
+        // `DomainDescription::complete`), we go over the exceptions within `lb..=ub` in order,
+        // starting from the first one. The exceptions should stay in the domain, so a gap ends
+        // directly before an exception (at `exception - 1`), and the next gap starts directly after
+        // it (at `exception + 1`). The first gap starts at `lb`, and the last gap ends at `ub`,
+        // which is handled by treating `ub + 1` as an additional exception.
+        //
+        // For example, with the range [5, 15] and the exceptions [8, 9, 12], the gaps are [5, 7],
+        // [9, 8] (which is empty, since 8 and 9 are adjacent), [10, 11], and [13, 15].
 
-        // The reason consists of:
-        // 1) All predicates which reason over a different domain than the propagated predicate
-        //    (which are all guaranteed to be satisfied)
-        for value_in_domain in lb..=ub {
-            if !exceptions.contains(&value_in_domain)
-                && context.contains(&propagated_domain, value_in_domain)
+        let mut next_gap_start = lb;
+
+        let first_exception_in_range = exceptions.partition_point(|&exception| exception < lb);
+        for exception in exceptions[first_exception_in_range..]
+            .iter()
+            .copied()
+            .take_while(|&exception| exception <= ub)
+            .chain(std::iter::once(ub + 1))
+        {
+            let gap_start = next_gap_start;
+            let gap_end = exception - 1;
+            next_gap_start = exception + 1;
+
+            // We skip the gaps which are empty or which have already been removed, to avoid
+            // creating a reason for them.
+            if gap_start > gap_end
+                || !context.contains_any_in_range(&propagated_domain, gap_start, gap_end)
             {
-                propagated = true;
+                continue;
+            }
+
+            // The reason consists of all predicates which reason over a different domain than the
+            // propagated predicate (which are all guaranteed to be satisfied).
+            let reason = if let Some(nogood_id) = nogood_id {
+                Reason::DynamicLazy(
+                    LazyNogoodExplanation::new()
+                        .with_nogood_id(nogood_id)
+                        .with_explains_extended_propagation(true)
+                        .into(),
+                )
+            } else {
+                (
+                    nogood
+                        .iter()
+                        .filter_map(|predicate_id| {
+                            let predicate = context.get_predicate(*predicate_id);
+
+                            (predicate.get_domain() != propagated_domain).then_some(predicate)
+                        })
+                        .collect::<PropositionalConjunction>(),
+                    inference_code,
+                )
+                    .into()
+            };
+
+            let result = context.remove_range(&propagated_domain, gap_start, gap_end, reason);
+            if result.is_err() {
                 statistics
                     .extended_propagation_statistics
-                    .num_extended_disequality_propagations += 1;
-                let reason = if let Some(nogood_id) = nogood_id {
-                    Reason::DynamicLazy(
-                        LazyNogoodExplanation::new()
-                            .with_nogood_id(nogood_id)
-                            .with_explains_extended_propagation(true)
-                            .into(),
-                    )
-                } else {
-                    (
-                        nogood
-                            .iter()
-                            .filter_map(|predicate_id| {
-                                let predicate = context.get_predicate(*predicate_id);
-
-                                (predicate.get_domain() != propagated_domain).then_some(predicate)
-                            })
-                            .collect::<PropositionalConjunction>(),
-                        inference_code,
-                    )
-                        .into()
-                };
-                let result = context.post(predicate!(propagated_domain != value_in_domain), reason);
-                if result.is_err() {
-                    statistics
-                        .extended_propagation_statistics
-                        .num_variables_propagated += 1;
-                }
-                result?
+                    .num_variables_propagated += 1;
             }
+            let num_removed_values = result?;
+
+            propagated = true;
+            statistics
+                .extended_propagation_statistics
+                .num_extended_disequality_propagations += num_removed_values;
         }
 
         if propagated {
@@ -1076,7 +1157,7 @@ impl NogoodPropagator {
             self.add_permanent_nogood(nogood, inference_code, context);
 
             self.propagation_buffer
-                .propagate_buffer(context, &mut self.statistics)
+                .propagate_buffer(context, &mut self.statistics, &mut self.domain_description)
                 .expect("Adding asserting nogood should not lead to conflict");
 
             return;
@@ -1130,6 +1211,7 @@ impl NogoodPropagator {
                 inference_code,
                 nogood_id,
                 &mut self.statistics,
+                &mut self.domain_description,
             )
             .expect("Asserting nogood cannot fail");
 
@@ -1304,84 +1386,135 @@ impl NogoodPropagator {
     }
 }
 
-/// Returns the following information about the unsatisfied predicates concerning the provided
-/// domain:
-/// 1. The values disequality values which are present in the nogood.
-/// 2. The lower-bound predicate, if present.
-/// 3. The upper-bound predicate, if present
-/// 4. The number of elements describing the domain.
-/// 5. The index of the last processed predicate of the domain.
-/// 6. Whether any predicates in the nogood are satisfied.
-fn get_domain_info(
-    context: &mut PropagationContext<'_>,
-    nogood: &[PredicateId],
-    propagated_domain: DomainId,
-) -> (
-    HashSet<i32>,
-    Option<Predicate>,
-    Option<Predicate>,
-    usize,
-    PredicateId,
-    bool,
-) {
-    // We keep track of the holes in the domains which are posted; these can be seen as
-    // "exceptions" to the removals of the domain
-    let mut exceptions: HashSet<i32> = Default::default();
+/// Describes the unassigned predicates of a nogood which reason over a single domain; this is the
+/// information required by extended nogood propagation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DomainDescription {
+    /// The described domain, or `None` if no description has been started.
+    described_domain: Option<DomainId>,
+    lower_bound_predicate: Option<Predicate>,
+    upper_bound_predicate: Option<Predicate>,
+    /// The values of the disequality predicates.
+    /// They are strictly increasing once the description is complete.
+    exceptions: Vec<i32>,
+    num_describing_predicates: usize,
+    last_describing_predicate_id: Option<PredicateId>,
+}
 
-    // We need to keep track of whether there is a lower-bound and/or upper-bound predicate in
-    // the nogood.
-    let mut lower_bound = None;
-    let mut upper_bound = None;
+impl DomainDescription {
+    /// Marks the description as not started.
+    /// The other fields are cleared by the next call to [`DomainDescription::start`].
+    pub(crate) fn reset(&mut self) {
+        self.described_domain = None;
+    }
 
-    let mut num_describing_domain = 0;
-    let mut last_describing_predicate_id = PredicateId::create_from_index(u32::MAX as usize);
-    let mut is_falsified = false;
-
-    for predicate_id in nogood.iter().copied() {
-        let predicate = context.get_predicate(predicate_id);
-
-        is_falsified |= context.is_predicate_id_falsified(predicate_id);
-
-        pumpkin_assert_moderate!(
-            predicate.get_domain() == propagated_domain
-                || context.is_predicate_id_satisfied(predicate_id),
-            "Expected {predicate} to be unassigned with {propagated_domain:?}",
-        );
-
-        // First, we filter out all of the predicates which are currently satisfied and
-        // which are not concerning the propagated domain id
-        if context.is_predicate_id_satisfied(predicate_id)
-            || predicate.get_domain() != propagated_domain
-        {
-            continue;
+    /// Returns the described domain, starting an empty description of the domain of
+    /// `nogood[0]` if no description has been started.
+    pub(crate) fn get_or_start(
+        &mut self,
+        context: &mut PropagationContext,
+        nogood: &[PredicateId],
+    ) -> DomainId {
+        match self.described_domain {
+            Some(domain) => domain,
+            None => {
+                let domain = context.get_predicate(nogood[0]).get_domain();
+                self.start(domain);
+                domain
+            }
         }
+    }
 
-        // Then we add the information of the predicates to our structures
-        num_describing_domain += 1;
-        last_describing_predicate_id = predicate_id;
+    /// Starts an empty description of the provided `domain`.
+    fn start(&mut self, domain: DomainId) {
+        self.described_domain = Some(domain);
+        self.lower_bound_predicate = None;
+        self.upper_bound_predicate = None;
+        self.exceptions.clear();
+        self.num_describing_predicates = 0;
+        self.last_describing_predicate_id = None;
+    }
+
+    /// Adds the provided unassigned predicate over the described domain to the description.
+    pub(crate) fn add_unassigned_predicate(
+        &mut self,
+        predicate_id: PredicateId,
+        predicate: Predicate,
+    ) {
+        pumpkin_assert_moderate!(Some(predicate.get_domain()) == self.described_domain);
+
+        self.num_describing_predicates += 1;
+        self.last_describing_predicate_id = Some(predicate_id);
         match predicate.get_predicate_type() {
             PredicateType::UpperBound => {
-                pumpkin_assert_simple!(upper_bound.is_none());
-                upper_bound = Some(predicate)
+                pumpkin_assert_simple!(self.upper_bound_predicate.is_none());
+                self.upper_bound_predicate = Some(predicate)
             }
             PredicateType::LowerBound => {
-                pumpkin_assert_simple!(lower_bound.is_none());
-                lower_bound = Some(predicate)
+                pumpkin_assert_simple!(self.lower_bound_predicate.is_none());
+                self.lower_bound_predicate = Some(predicate)
             }
-            PredicateType::NotEqual => {
-                let _ = exceptions.insert(predicate.get_right_hand_side());
-            }
+            PredicateType::NotEqual => self.exceptions.push(predicate.get_right_hand_side()),
             PredicateType::Equal => {}
         }
     }
-    (
-        exceptions,
-        lower_bound,
-        upper_bound,
-        num_describing_domain,
-        last_describing_predicate_id,
-        is_falsified,
-    )
+
+    /// Completes the description that the search for a new watcher of `nogood[1]` has built.
+    ///
+    /// That search visits every predicate except the two watched ones, and `nogood[1]` is
+    /// satisfied, so only `nogood[0]` remains to be added.
+    fn complete_with_watched_predicates(
+        &mut self,
+        context: &mut PropagationContext,
+        nogood: &[PredicateId],
+    ) {
+        pumpkin_assert_moderate!(context.is_predicate_id_satisfied(nogood[1]));
+
+        let _ = self.get_or_start(context, nogood);
+        if context.evaluate_predicate_id(nogood[0]).is_none() {
+            let predicate = context.get_predicate(nogood[0]);
+            self.add_unassigned_predicate(nogood[0], predicate);
+        }
+        self.complete();
+    }
+
+    /// Describes the unassigned predicates of `nogood`, which should all be over `domain`.
+    ///
+    /// Returns `false` if a predicate of `nogood` is falsified; the description is then
+    /// incomplete.
+    fn try_describe(
+        &mut self,
+        context: &mut PropagationContext,
+        nogood: &[PredicateId],
+        domain: DomainId,
+    ) -> bool {
+        self.start(domain);
+
+        for predicate_id in nogood.iter().copied() {
+            match context.evaluate_predicate_id(predicate_id) {
+                Some(true) => continue,
+                Some(false) => return false,
+                None => {}
+            }
+
+            let predicate = context.get_predicate(predicate_id);
+            pumpkin_assert_moderate!(
+                predicate.get_domain() == domain,
+                "Expected the unassigned {predicate} to be over {domain:?}",
+            );
+            self.add_unassigned_predicate(predicate_id, predicate);
+        }
+
+        self.complete();
+
+        true
+    }
+
+    /// Completes the description by sorting the exceptions and removing duplicates.
+    fn complete(&mut self) {
+        self.exceptions.sort_unstable();
+        self.exceptions.dedup();
+    }
 }
 
 /// Methods concerning the watchers and watch lists
@@ -2043,6 +2176,7 @@ impl NogoodPropagator {
                         inference_code,
                         &mut NogoodPropagatorStatistics::default(),
                         Some(nogood_id),
+                        &mut DomainDescription::default(),
                     )?;
                 }
             }

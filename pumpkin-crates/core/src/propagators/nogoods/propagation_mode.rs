@@ -10,6 +10,7 @@ use crate::predicates::Predicate;
 use crate::proof::InferenceCode;
 use crate::propagation::PropagationContext;
 use crate::propagation::ReadDomains;
+use crate::propagators::nogoods::DomainDescription;
 use crate::propagators::nogoods::NogoodId;
 use crate::propagators::nogoods::NogoodInfo;
 use crate::propagators::nogoods::NogoodPropagator;
@@ -60,38 +61,47 @@ pub enum PropagationMode {
 impl PropagationMode {
     /// Returns a [`WatcherProcessingStatus`] based on the [`Predicate`] pointed to by `index` in
     /// `nogood_predicates`.
+    ///
+    /// When using extended nogood propagation, the unassigned predicates over the domain of the
+    /// 0-th predicate are added to `domain_description`; it should be reset at the start of the
+    /// search for a new watcher. Note that the 0-th predicate is only replaced by a predicate over
+    /// the same domain, so the description remains valid.
     pub(crate) fn process_potential_watcher(
         &self,
         context: &mut PropagationContext,
         nogood_predicates: &[PredicateId],
         index: usize,
+        domain_description: &mut DomainDescription,
     ) -> WatcherProcessingStatus {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
-                // In the case of CPIP nogoods, we split into cases dependent on whether the
-                // predicate which we are processing reasons over the same domain.
-                //
-                // First, we store whether the current predicate reasons over the same domain as
-                // the predicate for which we are finding a new watcher.
-                let reasons_over_same_domain =
-                    context.get_predicate(nogood_predicates[index]).get_domain()
-                        == context.get_predicate(nogood_predicates[0]).get_domain();
+                // In the case of CPIP nogoods, we split into cases dependent on the state of the
+                // predicate which we are processing and on whether it reasons over the same domain
+                // as the predicate for which we are finding a new watcher.
+                let truth_value = context.evaluate_predicate_id(nogood_predicates[index]);
 
-                // Next we split into several cases depending on the states of the to process
-                // predicate.
-                match context.evaluate_predicate_id(nogood_predicates[index]) {
-                    None | Some(false) if !reasons_over_same_domain => {
-                        // If the predicate is unassigned and does not reason over the same
-                        // domain as the 0-th predicate, then we have found a new watch.
-                        WatcherProcessingStatus::FoundNewWatch
-                    }
-                    Some(false) => {
-                        assert!(reasons_over_same_domain);
-                        // Otherwise, we have found a falsified predicate, and we need to
-                        // update the zero-th predicate with this predicate.
-                        WatcherProcessingStatus::FalsifiedZeroth
-                    }
-                    _ => WatcherProcessingStatus::Continue,
+                // A satisfied predicate can never be a new watcher, regardless of its domain.
+                if truth_value == Some(true) {
+                    return WatcherProcessingStatus::Continue;
+                }
+
+                let zeroth_domain = domain_description.get_or_start(context, nogood_predicates);
+                let predicate = context.get_predicate(nogood_predicates[index]);
+
+                if predicate.get_domain() != zeroth_domain {
+                    // If the predicate is unassigned or falsified and does not reason over the
+                    // same domain as the 0-th predicate, then we have found a new watch.
+                    WatcherProcessingStatus::FoundNewWatch
+                } else if truth_value == Some(false) {
+                    // Otherwise, we have found a falsified predicate over the same domain, and we
+                    // need to update the zero-th predicate with this predicate.
+                    WatcherProcessingStatus::FalsifiedZeroth
+                } else {
+                    // The predicate is unassigned and reasons over the same domain, so extended
+                    // nogood propagation needs it in the description of the domain.
+                    domain_description
+                        .add_unassigned_predicate(nogood_predicates[index], predicate);
+                    WatcherProcessingStatus::Continue
                 }
             }
             PropagationMode::UnitPropagation => {
@@ -149,6 +159,7 @@ impl PropagationMode {
         inference_code: &InferenceCode,
         nogood_id: NogoodId,
         statistics: &mut NogoodPropagatorStatistics,
+        domain_description: &mut DomainDescription,
     ) -> PropagationStatusCP {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
@@ -160,6 +171,7 @@ impl PropagationMode {
                     inference_code,
                     statistics,
                     Some(nogood_id),
+                    domain_description,
                 )?;
             }
             PropagationMode::UnitPropagation => {
