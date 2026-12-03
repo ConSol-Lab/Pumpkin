@@ -1,3 +1,6 @@
+//! Defines [`Solution`] and [`SolutionReference`], an owned and a borrowed assignment of values to
+//! the variables, which both implement [`ProblemSolution`].
+
 use crate::engine::Assignments;
 use crate::engine::variables::DomainGeneratorIterator;
 use crate::engine::variables::DomainId;
@@ -83,10 +86,9 @@ impl From<Assignments> for Solution {
 }
 
 impl From<SolutionReference<'_>> for Solution {
+    /// Copies the domains of the solution, without the trail.
     fn from(value: SolutionReference) -> Self {
-        Self {
-            assignments: value.assignments.clone(),
-        }
+        value.assignments.clone_without_trail().into()
     }
 }
 

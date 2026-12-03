@@ -1,3 +1,6 @@
+//! Defines [`SelectionContext`], the view of the solver state that a [`Brancher`] uses to select
+//! its next decision.
+
 use std::fmt::Debug;
 
 use crate::basic_types::Random;
@@ -82,6 +85,6 @@ impl<'a> SelectionContext<'a> {
 
     /// Returns a [`Solution`] containing the values which are currently assigned.
     pub fn solution(&self) -> Solution {
-        Solution::from(self.state.assignments.clone())
+        Solution::from(self.state.assignments.clone_without_trail())
     }
 }
