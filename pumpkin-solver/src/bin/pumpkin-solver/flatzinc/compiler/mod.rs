@@ -27,7 +27,7 @@ pub(crate) fn compile(
     let mut context = CompilationContext::new(solver);
 
     define_constants::run(&ast, &mut context)?;
-    reserve_constraint_tags::run(&ast, &mut context)?;
+    reserve_constraint_tags::run(&mut ast, &mut context)?;
     remove_unused_variables::run(&mut ast, &mut context)?;
     prepare_variables::run(&ast, &mut context)?;
     merge_equivalences::run(&ast, &mut context, &options)?;
