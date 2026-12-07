@@ -118,7 +118,7 @@ pub struct LinearNotEqualPropagator<Var> {
     /// single unfixed variable and can only detect conflicts if all variables are assigned
     number_of_fixed_terms: usize,
     /// The sum of the values of the fixed terms
-    fixed_lhs: i32,
+    fixed_lhs: i64,
     /// Indicates whether the single unfixed variable has been updated; if this is the case then
     /// the propagator is not scheduled again
     unfixed_variable_has_been_updated: bool,
@@ -148,7 +148,7 @@ where
         // If the updated term is fixed then we update the number of fixed variables
         self.number_of_fixed_terms += 1;
         // We update the value of the left-hand side with the value of the newly fixed variable
-        self.fixed_lhs += context.lower_bound(&self.terms[local_id.unpack() as usize]);
+        self.fixed_lhs += context.lower_bound(&self.terms[local_id.unpack() as usize]) as i64;
 
         // Either the number of fixed variables is the number of terms - 1 in which case we can
         // propagate if it has not been updated before; if it has been updated then we don't need to
@@ -160,7 +160,7 @@ where
         // - Either we can report a conflict
         // - Or the sum of the values of the left-hand side is inaccurate and we should recalculate
         let is_conflicting_or_outdated = self.number_of_fixed_terms == self.terms.len()
-            && (self.should_recalculate_lhs || self.fixed_lhs == self.rhs);
+            && (self.should_recalculate_lhs || self.fixed_lhs == self.rhs as i64);
         if can_propagate || is_conflicting_or_outdated {
             EnqueueDecision::Enqueue
         } else {
@@ -211,7 +211,7 @@ where
 
             // The value which would cause a conflict if the current variable would be set equal to
             // this
-            let value_to_remove = self.rhs - self.fixed_lhs;
+            let value_to_remove = self.rhs as i64 - self.fixed_lhs;
 
             // We find the value which is unfixed
             // We could make use of a sparse-set to determine this, if necessary
@@ -221,7 +221,10 @@ where
                 .position(|x_i| !context.is_fixed(x_i))
                 .unwrap();
 
-            if context.contains(&self.terms[unfixed_x_i], value_to_remove) {
+            // A value which does not fit in an i32 is not in the domain of the unfixed variable
+            if let Ok(value_to_remove) = i32::try_from(value_to_remove)
+                && context.contains(&self.terms[unfixed_x_i], value_to_remove)
+            {
                 // We keep track of whether we have removed the value which could cause a conflict
                 // from the unfixed variable
                 self.unfixed_variable_has_been_updated = true;
@@ -266,6 +269,10 @@ where
 
         if num_fixed == self.terms.len() - 1 {
             let value_to_remove = self.rhs as i64 - lhs;
+            // A value which does not fit in an i32 is not in the domain of the unfixed variable
+            let Ok(value_to_remove) = i32::try_from(value_to_remove) else {
+                return Ok(());
+            };
 
             let unfixed_x_i = self
                 .terms
@@ -281,12 +288,7 @@ where
                 .map(|(_, x_i)| predicate![x_i == context.lower_bound(x_i)])
                 .collect::<PropositionalConjunction>();
             context.post(
-                predicate![
-                    self.terms[unfixed_x_i]
-                        != value_to_remove
-                            .try_into()
-                            .expect("Expected to be able to fit i64 into i32")
-                ],
+                predicate![self.terms[unfixed_x_i] != value_to_remove],
                 (reason, &self.inference_code),
             )?;
         } else if num_fixed == self.terms.len() && lhs == self.rhs as i64 {
@@ -321,7 +323,7 @@ impl<Var: IntegerVariable + 'static> LinearNotEqualPropagator<Var> {
                 .iter()
                 .fold((0, 0), |(fixed_lhs, number_of_fixed_terms), term| {
                     if let Some(fixed_term) = context.fixed_value(term) {
-                        (fixed_lhs + fixed_term, number_of_fixed_terms + 1)
+                        (fixed_lhs + fixed_term as i64, number_of_fixed_terms + 1)
                     } else {
                         (fixed_lhs, number_of_fixed_terms)
                     }
@@ -331,7 +333,7 @@ impl<Var: IntegerVariable + 'static> LinearNotEqualPropagator<Var> {
     /// Determines whether a conflict has occurred and calculate the reason for the conflict
     fn check_for_conflict(&self, context: Domains) -> Result<(), PropagatorConflict> {
         pumpkin_assert_simple!(!self.should_recalculate_lhs);
-        if self.number_of_fixed_terms == self.terms.len() && self.fixed_lhs == self.rhs {
+        if self.number_of_fixed_terms == self.terms.len() && self.fixed_lhs == self.rhs as i64 {
             let conjunction = self
                 .terms
                 .iter()
@@ -358,10 +360,11 @@ impl<Var: IntegerVariable + 'static> LinearNotEqualPropagator<Var> {
         let number_of_fixed_terms_is_correct =
             self.number_of_fixed_terms == expected_number_of_fixed_terms;
 
-        let expected_fixed_lhs: i32 = self
+        let expected_fixed_lhs: i64 = self
             .terms
             .iter()
             .filter_map(|x_i| context.fixed_value(x_i))
+            .map(|value| value as i64)
             .sum();
         let lhs_is_outdated_or_correct =
             self.should_recalculate_lhs || self.fixed_lhs == expected_fixed_lhs;
@@ -503,6 +506,54 @@ mod tests {
         let _ = state.post(predicate![y != 1]).unwrap();
         let _ = state.post(predicate![y != 2]).unwrap();
 
+        state.propagate_to_fixed_point().expect("non-empty domain");
+    }
+
+    #[test]
+    fn value_beyond_i32_range_is_not_removed() {
+        let mut state = State::default();
+        let rhs = 0;
+        let y_value = -1_500_000_000;
+        let z_value = -1_500_000_000;
+        // The constraint only forbids `x = rhs - y - z`, which does not fit in an i32; this is
+        // the value that remains after wrapping it to an i32.
+        let wrapped_value = (rhs as i64 - y_value as i64 - z_value as i64) as i32;
+
+        let x = state.new_interval_variable(wrapped_value - 1, wrapped_value + 1, None);
+        let y = state.new_interval_variable(y_value, y_value, None);
+        let z = state.new_interval_variable(z_value, z_value, None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(LinearNotEqualPropagatorArgs {
+            terms: [x, y, z].into(),
+            rhs,
+            constraint_tag,
+        });
+        state.propagate_to_fixed_point().expect("non-empty domain");
+
+        assert!(state.contains(x, wrapped_value));
+    }
+
+    #[test]
+    fn sum_beyond_i32_range_is_not_a_conflict() {
+        let mut state = State::default();
+        let rhs = 0;
+        let y_value = -1_500_000_000;
+        let z_value = -1_500_000_000;
+        // With this value of `x`, the sum differs from `rhs` but is equal to it after wrapping to
+        // an i32.
+        let x_value = (rhs as i64 - y_value as i64 - z_value as i64) as i32;
+
+        let x = state.new_interval_variable(x_value, x_value, None);
+        let y = state.new_interval_variable(y_value, y_value, None);
+        let z = state.new_interval_variable(z_value, z_value, None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(LinearNotEqualPropagatorArgs {
+            terms: [x, y, z].into(),
+            rhs,
+            constraint_tag,
+        });
         state.propagate_to_fixed_point().expect("non-empty domain");
     }
 }
