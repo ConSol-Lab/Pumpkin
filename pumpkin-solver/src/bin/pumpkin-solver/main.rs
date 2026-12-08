@@ -227,6 +227,21 @@ struct Args {
     )]
     free_search: bool,
 
+    /// Disables sharing the activity of a predicate and its negation in the default search
+    /// (VSIDS) for FlatZinc instances.
+    ///
+    /// By default, `[x <= v]` and `[x >= v + 1]` share an activity, as do `[x == v]` and
+    /// `[x != v]` (similar to Chuffed); before the first solution is found, `[x <= v]` and
+    /// `[x == v]` are decided upon. This applies both to the default search used during free
+    /// search and to the default search which fixes the variables not covered by the search
+    /// annotation.
+    #[arg(
+        help_heading = "Search",
+        long = "no-vsids-shared-activity",
+        verbatim_doc_comment
+    )]
+    no_vsids_shared_activity: bool,
+
     /// Determines the conflict resolver.
     #[arg(
         help_heading = "Conflict Analysis",
@@ -785,6 +800,7 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_shared_activity: !args.no_vsids_shared_activity,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -807,6 +823,7 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_shared_activity: !args.no_vsids_shared_activity,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -833,6 +850,7 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_shared_activity: !args.no_vsids_shared_activity,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -859,6 +877,7 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_shared_activity: !args.no_vsids_shared_activity,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -885,6 +904,7 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_shared_activity: !args.no_vsids_shared_activity,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,

@@ -62,6 +62,9 @@ pub(crate) struct FlatZincOptions {
     /// If `true`, the solver will not strictly keep to the search annotations in the flatzinc.
     pub(crate) free_search: bool,
 
+    /// If `true`, the default search lets a predicate and its negation share their activity.
+    pub(crate) vsids_shared_activity: bool,
+
     /// For satisfaction problems, print all solutions. For optimisation problems, this instructs
     /// the solver to print intermediate solutions.
     pub(crate) all_solutions: bool,
@@ -172,19 +175,25 @@ pub(crate) fn solve<R: ConflictResolver>(
         if instance.objective_function.is_some() {
             // If there is an objective, then we use the provided search until the first solution,
             // and then we switch to default search
-            DynamicBrancher::new(vec![Box::new(AlternatingBrancher::new(
-                &solver,
-                instance.search.expect("Expected a search to be defined"),
-                UntilSolution::new(EveryXRestarts::new(1)),
-            ))])
+            DynamicBrancher::new(vec![Box::new(
+                AlternatingBrancher::new(
+                    &solver,
+                    instance.search.expect("Expected a search to be defined"),
+                    UntilSolution::new(EveryXRestarts::new(1)),
+                )
+                .with_shared_activity(options.vsids_shared_activity),
+            )])
         } else {
             // If there is no objective, then we alternate between the provided strategy and the
             // default search every restart
-            DynamicBrancher::new(vec![Box::new(AlternatingBrancher::new(
-                &solver,
-                instance.search.expect("Expected a search to be defined"),
-                EveryXRestarts::new(1),
-            ))])
+            DynamicBrancher::new(vec![Box::new(
+                AlternatingBrancher::new(
+                    &solver,
+                    instance.search.expect("Expected a search to be defined"),
+                    EveryXRestarts::new(1),
+                )
+                .with_shared_activity(options.vsids_shared_activity),
+            )])
         }
     } else {
         instance.search.expect("Expected a search to be defined")

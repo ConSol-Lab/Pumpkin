@@ -7,6 +7,7 @@ use pumpkin_core::containers::StorageKey;
 use pumpkin_core::create_statistics_struct;
 use pumpkin_core::predicates::DeletablePredicateIdGenerator;
 use pumpkin_core::predicates::Predicate;
+use pumpkin_core::predicates::PredicateType;
 use pumpkin_core::propagation::PredicateId;
 use pumpkin_core::propagation::ReadDomains;
 use pumpkin_core::results::Solution;
@@ -97,6 +98,9 @@ pub struct AutonomousSearch<BackupBrancher> {
     /// This is used to prevent unnecessary work when [`AutonomousSearch::synchronise`] is called
     /// multiple times in a row without a call to [`AutonomousSearch::next_decision`].
     should_synchronise: bool,
+    /// Whether a predicate and its negation share their activity (see
+    /// [`AutonomousSearch::with_shared_activity`]).
+    shared_activity: bool,
 }
 
 create_statistics_struct!(AutonomousSearchStatistics {
@@ -137,6 +141,7 @@ impl DefaultBrancher {
             decay_factor: DEFAULT_VSIDS_DECAY_FACTOR,
             best_known_solution: None,
             should_synchronise: false,
+            shared_activity: false,
             backup_brancher: IndependentVariableValueBrancher::new(
                 RandomSelector::new(domains),
                 RandomSplitter,
@@ -166,8 +171,30 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
             decay_factor: DEFAULT_VSIDS_DECAY_FACTOR,
             best_known_solution: None,
             should_synchronise: false,
+            shared_activity: false,
             backup_brancher,
             statistics: Default::default(),
+        }
+    }
+
+    /// Lets a predicate and its negation share a single activity (similar to Chuffed): `[x <= v]`
+    /// and `[x >= v + 1]` share an activity, as do `[x == v]` and `[x != v]`.
+    ///
+    /// The activity is stored for `[x <= v]` and `[x == v]`; if there is no best-known solution,
+    /// then these are the predicates which are decided upon.
+    pub fn with_shared_activity(mut self, shared_activity: bool) -> Self {
+        self.shared_activity = shared_activity;
+        self
+    }
+
+    /// Returns the predicate whose activity is bumped when `predicate` is bumped.
+    fn predicate_holding_activity(&self, predicate: Predicate) -> Predicate {
+        if !self.shared_activity {
+            return predicate;
+        }
+        match predicate.get_predicate_type() {
+            PredicateType::UpperBound | PredicateType::Equal => predicate,
+            PredicateType::LowerBound | PredicateType::NotEqual => !predicate,
         }
     }
 
@@ -182,6 +209,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     /// Bumps the activity of a predicate by [`Vsids::increment`].
     /// Used when a predicate is encountered during a conflict.
     fn bump_activity(&mut self, predicate: Predicate) {
+        let predicate = self.predicate_holding_activity(predicate);
         self.statistics.num_predicates_added +=
             (!self.predicate_id_info.has_id_for_predicate(predicate)) as usize;
         let id = self.predicate_id_info.get_id(predicate);
@@ -369,6 +397,35 @@ mod tests {
 
     use super::AutonomousSearch;
     use crate::testing::TestRandom;
+
+    #[test]
+    fn shared_activity_bumps_negation_and_decides_upper_bound() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 10, None);
+
+        let mut brancher = AutonomousSearch::new_from_domains([x, y]).with_shared_activity(true);
+        brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
+        brancher.on_appearance_in_conflict_predicate(predicate!(x <= 4));
+        brancher.on_appearance_in_conflict_predicate(predicate!(y != 3));
+
+        let mut test_rng = TestRandom::default();
+        let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
+        assert_eq!(decision, Some(predicate!(x <= 4)));
+    }
+
+    #[test]
+    fn shared_activity_decides_equality() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        let mut brancher = AutonomousSearch::new_from_domains([x]).with_shared_activity(true);
+        brancher.on_appearance_in_conflict_predicate(predicate!(x != 3));
+
+        let mut test_rng = TestRandom::default();
+        let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
+        assert_eq!(decision, Some(predicate!(x == 3)));
+    }
 
     #[test]
     fn brancher_picks_bumped_values() {

@@ -34,6 +34,12 @@
       "linear-sat-unsat"
     ],
     [
+      "--no-vsids-shared-activity",
+      "Disables sharing the activity of a predicate and its negation in the default search (VSIDS) for FlatZinc instances.",
+      "bool",
+      "false"
+    ],
+    [
       "--conflict-resolver",
       "Determines the conflict resolver. [default: one-uip] [possible values: no-learning, one-uip, all-decision, extended-cpip, bounds-extended-cpip]",
       "opt:no-learning:one-uip:all-decision:extended-cpip:bounds-extended-cpip",
