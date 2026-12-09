@@ -14,6 +14,7 @@ use std::time::Instant;
 use pumpkin_branching::branching::alternating::AlternatingBrancher;
 use pumpkin_branching::branching::alternating::every_x_restarts::EveryXRestarts;
 use pumpkin_branching::branching::alternating::until_solution::UntilSolution;
+use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_branching::branching::dynamic_brancher::DynamicBrancher;
 use pumpkin_core::conflict_resolving::ConflictResolver;
 use pumpkin_core::statistics::log_statistic;
@@ -64,6 +65,10 @@ pub(crate) struct FlatZincOptions {
 
     /// If `true`, the default search lets a predicate and its negation share their activity.
     pub(crate) vsids_shared_activity: bool,
+
+    /// Determines when the default search uses the value to which a variable was last fixed as
+    /// the polarity of its decisions.
+    pub(crate) vsids_phase_saving: PhaseSaving,
 
     /// For satisfaction problems, print all solutions. For optimisation problems, this instructs
     /// the solver to print intermediate solutions.
@@ -181,7 +186,8 @@ pub(crate) fn solve<R: ConflictResolver>(
                     instance.search.expect("Expected a search to be defined"),
                     UntilSolution::new(EveryXRestarts::new(1)),
                 )
-                .with_shared_activity(options.vsids_shared_activity),
+                .with_shared_activity(options.vsids_shared_activity)
+                .with_phase_saving(options.vsids_phase_saving),
             )])
         } else {
             // If there is no objective, then we alternate between the provided strategy and the
@@ -192,7 +198,8 @@ pub(crate) fn solve<R: ConflictResolver>(
                     instance.search.expect("Expected a search to be defined"),
                     EveryXRestarts::new(1),
                 )
-                .with_shared_activity(options.vsids_shared_activity),
+                .with_shared_activity(options.vsids_shared_activity)
+                .with_phase_saving(options.vsids_phase_saving),
             )])
         }
     } else {

@@ -17,6 +17,7 @@ use crate::DefaultBrancher;
 use crate::branching::alternating::strategies::AlternatingStrategy;
 #[cfg(doc)]
 use crate::branching::autonomous_search::AutonomousSearch;
+use crate::branching::autonomous_search::PhaseSaving;
 
 /// A [`Brancher`] which switches between its provided brancher and [`DefaultBrancher`] based on the
 /// provided [`AlternatingStrategy`].
@@ -60,6 +61,12 @@ impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
     /// [`AutonomousSearch::with_shared_activity`].
     pub fn with_shared_activity(mut self, shared_activity: bool) -> Self {
         self.default_brancher = self.default_brancher.with_shared_activity(shared_activity);
+        self
+    }
+
+    /// Sets phase saving in the [`DefaultBrancher`]; see [`AutonomousSearch::with_phase_saving`].
+    pub fn with_phase_saving(mut self, phase_saving: PhaseSaving) -> Self {
+        self.default_brancher = self.default_brancher.with_phase_saving(phase_saving);
         self
     }
 

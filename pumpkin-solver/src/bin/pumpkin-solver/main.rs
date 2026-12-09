@@ -26,6 +26,7 @@ use parsers::dimacs::SolverArgs;
 use parsers::dimacs::SolverDimacsSink;
 use parsers::dimacs::parse_cnf;
 use pumpkin_branching::DefaultBrancher;
+use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_conflict_resolvers::resolvers::AnalysisMode;
 use pumpkin_conflict_resolvers::resolvers::NoLearningResolver;
 use pumpkin_conflict_resolvers::resolvers::ResolutionResolver;
@@ -241,6 +242,18 @@ struct Args {
         verbatim_doc_comment
     )]
     no_vsids_shared_activity: bool,
+
+    /// Determines when the default search (VSIDS) for FlatZinc instances decides on the polarity
+    /// which is consistent with the value to which the variable was last fixed before
+    /// backtracking (phase saving); otherwise, the polarity is consistent with the best-known
+    /// solution.
+    #[arg(
+        help_heading = "Search",
+        long = "vsids-phase-saving",
+        value_enum,
+        default_value_t = PhaseSaving::Off
+    )]
+    vsids_phase_saving: PhaseSaving,
 
     /// Determines the conflict resolver.
     #[arg(
@@ -801,6 +814,7 @@ fn run() -> PumpkinResult<()> {
                 FlatZincOptions {
                     free_search: args.free_search,
                     vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -824,6 +838,7 @@ fn run() -> PumpkinResult<()> {
                 FlatZincOptions {
                     free_search: args.free_search,
                     vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -851,6 +866,7 @@ fn run() -> PumpkinResult<()> {
                 FlatZincOptions {
                     free_search: args.free_search,
                     vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -878,6 +894,7 @@ fn run() -> PumpkinResult<()> {
                 FlatZincOptions {
                     free_search: args.free_search,
                     vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -905,6 +922,7 @@ fn run() -> PumpkinResult<()> {
                 FlatZincOptions {
                     free_search: args.free_search,
                     vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,

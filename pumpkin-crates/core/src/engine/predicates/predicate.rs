@@ -42,6 +42,30 @@ impl Predicate {
         Self { id, value }
     }
 
+    /// Returns whether the [`Predicate`] would be true if the underlying [`DomainId`] were to be
+    /// assigned to the provided `value`.
+    ///
+    /// # Example
+    /// ```
+    /// # use pumpkin_core::variables::DomainId;
+    /// # use pumpkin_core::predicate;
+    /// let x = DomainId::new(0);
+    ///
+    /// assert!(predicate![x >= 5].is_true_if_assigned_to(6));
+    /// assert!(!predicate![x != 10].is_true_if_assigned_to(10));
+    /// assert!(predicate![x == 5].is_true_if_assigned_to(5));
+    /// ```
+    pub fn is_true_if_assigned_to(self, value: i32) -> bool {
+        let rhs = self.get_right_hand_side();
+
+        match self.get_predicate_type() {
+            PredicateType::LowerBound => value >= rhs,
+            PredicateType::UpperBound => value <= rhs,
+            PredicateType::Equal => value == rhs,
+            PredicateType::NotEqual => value != rhs,
+        }
+    }
+
     /// Returns `true` if `self` implies `other`.
     ///
     /// # Example

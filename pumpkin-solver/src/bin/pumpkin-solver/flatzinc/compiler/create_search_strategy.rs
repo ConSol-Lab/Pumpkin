@@ -216,7 +216,8 @@ fn create_from_search_strategy(
         }
         brancher.add_brancher(Box::new(
             DefaultBrancher::default_over_all_variables(context.solver)
-                .with_shared_activity(options.vsids_shared_activity),
+                .with_shared_activity(options.vsids_shared_activity)
+                .with_phase_saving(options.vsids_phase_saving),
         ));
     }
 
