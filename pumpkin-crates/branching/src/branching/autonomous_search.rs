@@ -115,12 +115,12 @@ pub struct AutonomousSearch<BackupBrancher> {
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum PhaseSaving {
     /// The polarity is determined by the best-known solution only.
-    #[default]
     Off,
     /// The saved value is used whenever there is one; otherwise the best-known solution is used.
     Always,
     /// The saved value is used until the first solution is found; afterwards the best-known
     /// solution is used.
+    #[default]
     BeforeFirstSolution,
 }
 
@@ -163,7 +163,7 @@ impl DefaultBrancher {
             best_known_solution: None,
             should_synchronise: false,
             shared_activity: false,
-            phase_saving: PhaseSaving::Off,
+            phase_saving: PhaseSaving::default(),
             saved_values: KeyedVec::default(),
             backup_brancher: IndependentVariableValueBrancher::new(
                 RandomSelector::new(domains),
@@ -195,7 +195,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
             best_known_solution: None,
             should_synchronise: false,
             shared_activity: false,
-            phase_saving: PhaseSaving::Off,
+            phase_saving: PhaseSaving::default(),
             saved_values: KeyedVec::default(),
             backup_brancher,
             statistics: Default::default(),

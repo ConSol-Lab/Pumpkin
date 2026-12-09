@@ -251,7 +251,7 @@ struct Args {
         help_heading = "Search",
         long = "vsids-phase-saving",
         value_enum,
-        default_value_t = PhaseSaving::Off
+        default_value_t
     )]
     vsids_phase_saving: PhaseSaving,
 

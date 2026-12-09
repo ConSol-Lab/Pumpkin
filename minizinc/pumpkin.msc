@@ -41,9 +41,9 @@
     ],
     [
       "--vsids-phase-saving",
-      "Determines when the default search (VSIDS) for FlatZinc instances decides on the polarity which is consistent with the value to which the variable was last fixed before backtracking (phase saving); otherwise, the polarity is consistent with the best-known solution [default: off] [possible values: off, always, before-first-solution]",
+      "Determines when the default search (VSIDS) for FlatZinc instances decides on the polarity which is consistent with the value to which the variable was last fixed before backtracking (phase saving); otherwise, the polarity is consistent with the best-known solution [default: before-first-solution] [possible values: off, always, before-first-solution]",
       "opt:off:always:before-first-solution",
-      "off"
+      "before-first-solution"
     ],
     [
       "--conflict-resolver",
