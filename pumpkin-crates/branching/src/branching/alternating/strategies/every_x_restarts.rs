@@ -83,6 +83,7 @@ impl AlternatingStrategy for EveryXRestarts {
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_core::Solver;
     use pumpkin_core::branching::Brancher;
     use pumpkin_core::branching::SelectionContext;
     use pumpkin_core::state::State;
@@ -101,14 +102,10 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(
-                state.get_domain_ids(),
-                ActivitySharing::Separate,
-                PhaseSaving::SolutionGuided,
-            ),
+            DefaultBrancher::default_over_all_variables(&Solver::default()),
             EveryXRestarts::new(1),
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         assert!(!brancher.is_using_default_brancher());
@@ -134,14 +131,10 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(
-                state.get_domain_ids(),
-                ActivitySharing::Separate,
-                PhaseSaving::SolutionGuided,
-            ),
+            DefaultBrancher::default_over_all_variables(&Solver::default()),
             EveryXRestarts::new(2),
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         assert!(!brancher.is_using_default_brancher());

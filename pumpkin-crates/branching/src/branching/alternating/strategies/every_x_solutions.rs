@@ -68,14 +68,10 @@ mod tests {
         let solver = Solver::default();
         let mut brancher = AlternatingBrancher::new(
             &solver,
-            DefaultBrancher::with_options(
-                &solver,
-                ActivitySharing::Separate,
-                PhaseSaving::SolutionGuided,
-            ),
+            DefaultBrancher::default_over_all_variables(&solver),
             EveryXSolutions::new(2),
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         let empty_solution = Solution::default();
