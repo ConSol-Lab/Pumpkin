@@ -350,7 +350,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     fn determine_polarity(&self, predicate: Predicate) -> Predicate {
         // First, we check whether there is a saved value to consider from phase-saving.
         if let Some(value) = self.phase_saving_value(predicate) {
-            return if predicate.is_true_if_assigned_to(value) {
+            return if predicate.evaluate(value) {
                 predicate
             } else {
                 !predicate

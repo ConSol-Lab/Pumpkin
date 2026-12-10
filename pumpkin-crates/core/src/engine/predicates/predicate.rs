@@ -51,11 +51,11 @@ impl Predicate {
     /// # use pumpkin_core::predicate;
     /// let x = DomainId::new(0);
     ///
-    /// assert!(predicate![x >= 5].is_true_if_assigned_to(6));
-    /// assert!(!predicate![x != 10].is_true_if_assigned_to(10));
-    /// assert!(predicate![x == 5].is_true_if_assigned_to(5));
+    /// assert!(predicate![x >= 5].evaluate(6));
+    /// assert!(!predicate![x != 10].evaluate(10));
+    /// assert!(predicate![x == 5].evaluate(5));
     /// ```
-    pub fn is_true_if_assigned_to(self, value: i32) -> bool {
+    pub fn evaluate(self, value: i32) -> bool {
         let rhs = self.get_right_hand_side();
 
         match self.get_predicate_type() {
