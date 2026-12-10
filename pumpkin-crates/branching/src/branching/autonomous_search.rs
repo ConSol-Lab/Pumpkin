@@ -1,3 +1,6 @@
+//! Defines [`AutonomousSearch`], a [`Brancher`] that selects predicates with VSIDS and their truth
+//! values with solution-based phase saving.
+
 use pumpkin_core::Solver;
 use pumpkin_core::branching::Brancher;
 use pumpkin_core::branching::BrancherEvent;
@@ -435,7 +438,9 @@ impl<BackupBrancher: Brancher> Brancher for AutonomousSearch<BackupBrancher> {
     }
 
     fn on_solution(&mut self, solution: SolutionReference) {
-        // We store the best known solution
+        // The previous best known solution is dropped before the new one is copied, so that only
+        // one copy is alive at a time.
+        self.best_known_solution = None;
         self.best_known_solution = Some(solution.into());
         self.backup_brancher.on_solution(solution);
     }
