@@ -90,6 +90,8 @@ mod tests {
     use crate::DefaultBrancher;
     use crate::branching::alternating::alternating_brancher::AlternatingBrancher;
     use crate::branching::alternating::every_x_restarts::EveryXRestarts;
+    use crate::branching::autonomous_search::ActivitySharing;
+    use crate::branching::autonomous_search::PhaseSaving;
     use crate::testing::TestRandom;
 
     #[test]
@@ -99,8 +101,14 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::new_from_domains(
+                state.get_domain_ids(),
+                ActivitySharing::Separate,
+                PhaseSaving::SolutionGuided,
+            ),
             EveryXRestarts::new(1),
+            ActivitySharing::Separate,
+            PhaseSaving::SolutionGuided,
         );
 
         assert!(!brancher.is_using_default_brancher());
@@ -126,8 +134,14 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::new_from_domains(
+                state.get_domain_ids(),
+                ActivitySharing::Separate,
+                PhaseSaving::SolutionGuided,
+            ),
             EveryXRestarts::new(2),
+            ActivitySharing::Separate,
+            PhaseSaving::SolutionGuided,
         );
 
         assert!(!brancher.is_using_default_brancher());

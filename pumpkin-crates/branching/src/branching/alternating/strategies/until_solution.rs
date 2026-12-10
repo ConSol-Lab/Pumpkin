@@ -96,6 +96,8 @@ mod tests {
     use crate::branching::alternating::every_x_restarts::EveryXRestarts;
     use crate::branching::alternating::other_only::OtherOnly;
     use crate::branching::alternating::until_solution::UntilSolution;
+    use crate::branching::autonomous_search::ActivitySharing;
+    use crate::branching::autonomous_search::PhaseSaving;
     use crate::testing::TestRandom;
 
     #[test]
@@ -103,8 +105,14 @@ mod tests {
         let solver = Solver::default();
         let mut brancher = AlternatingBrancher::new(
             &solver,
-            DefaultBrancher::default_over_all_variables(&solver),
+            DefaultBrancher::with_options(
+                &solver,
+                ActivitySharing::Separate,
+                PhaseSaving::SolutionGuided,
+            ),
             UntilSolution::new(OtherOnly),
+            ActivitySharing::Separate,
+            PhaseSaving::SolutionGuided,
         );
 
         let empty_solution = Solution::default();
@@ -125,8 +133,14 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::new_from_domains(
+                state.get_domain_ids(),
+                ActivitySharing::Separate,
+                PhaseSaving::SolutionGuided,
+            ),
             UntilSolution::new(OtherOnly),
+            ActivitySharing::Separate,
+            PhaseSaving::SolutionGuided,
         );
 
         assert!(!brancher.is_using_default_brancher());
@@ -163,8 +177,14 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::new_from_domains(
+                state.get_domain_ids(),
+                ActivitySharing::Separate,
+                PhaseSaving::SolutionGuided,
+            ),
             UntilSolution::new(EveryXRestarts::new(1)),
+            ActivitySharing::Separate,
+            PhaseSaving::SolutionGuided,
         );
 
         assert!(!brancher.is_using_default_brancher());

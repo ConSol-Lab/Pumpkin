@@ -15,6 +15,7 @@ use pumpkin_core::variables::DomainId;
 use super::BrancherToUse;
 use crate::DefaultBrancher;
 use crate::branching::alternating::strategies::AlternatingStrategy;
+use crate::branching::autonomous_search::ActivitySharing;
 #[cfg(doc)]
 use crate::branching::autonomous_search::AutonomousSearch;
 use crate::branching::autonomous_search::PhaseSaving;
@@ -40,8 +41,22 @@ pub struct AlternatingBrancher<OtherBrancher, Strategy> {
 impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
     AlternatingBrancher<OtherBrancher, Strategy>
 {
-    pub fn new(solver: &Solver, other_brancher: OtherBrancher, strategy: Strategy) -> Self {
-        Self::new_from_domains(solver.get_domains(), other_brancher, strategy)
+    /// Creates a new instance; see [`AutonomousSearch::new`] for `activity_sharing` and
+    /// `phase_saving`, which configure the [`DefaultBrancher`].
+    pub fn new(
+        solver: &Solver,
+        other_brancher: OtherBrancher,
+        strategy: Strategy,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
+    ) -> Self {
+        Self::new_from_domains(
+            solver.get_domains(),
+            other_brancher,
+            strategy,
+            activity_sharing,
+            phase_saving,
+        )
     }
 
     /// Creates a new instance considering all of the provided `domains`.
@@ -49,25 +64,18 @@ impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
         domains: impl IntoIterator<Item = DomainId>,
         other_brancher: OtherBrancher,
         strategy: Strategy,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
     ) -> Self {
         Self {
             other_brancher,
-            default_brancher: DefaultBrancher::new_from_domains(domains),
+            default_brancher: DefaultBrancher::new_from_domains(
+                domains,
+                activity_sharing,
+                phase_saving,
+            ),
             strategy,
         }
-    }
-
-    /// Lets a predicate and its negation share their activity in the [`DefaultBrancher`]; see
-    /// [`AutonomousSearch::with_shared_activity`].
-    pub fn with_shared_activity(mut self, shared_activity: bool) -> Self {
-        self.default_brancher = self.default_brancher.with_shared_activity(shared_activity);
-        self
-    }
-
-    /// Sets phase saving in the [`DefaultBrancher`]; see [`AutonomousSearch::with_phase_saving`].
-    pub fn with_phase_saving(mut self, phase_saving: PhaseSaving) -> Self {
-        self.default_brancher = self.default_brancher.with_phase_saving(phase_saving);
-        self
     }
 
     #[cfg(test)]

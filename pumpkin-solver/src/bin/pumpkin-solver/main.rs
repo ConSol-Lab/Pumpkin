@@ -26,6 +26,7 @@ use parsers::dimacs::SolverArgs;
 use parsers::dimacs::SolverDimacsSink;
 use parsers::dimacs::parse_cnf;
 use pumpkin_branching::DefaultBrancher;
+use pumpkin_branching::branching::autonomous_search::ActivitySharing;
 use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_conflict_resolvers::resolvers::AnalysisMode;
 use pumpkin_conflict_resolvers::resolvers::NoLearningResolver;
@@ -811,7 +812,11 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
-                    vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
                     vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
@@ -835,7 +840,11 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
-                    vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
                     vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
@@ -863,7 +872,11 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
-                    vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
                     vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
@@ -891,7 +904,11 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
-                    vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
                     vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
@@ -919,7 +936,11 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
-                    vsids_shared_activity: !args.no_vsids_shared_activity,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
                     vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
