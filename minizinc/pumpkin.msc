@@ -41,8 +41,8 @@
     ],
     [
       "--vsids-phase-saving",
-      "Determines when the default search (VSIDS) applies phase-saving. [default: before-first-solution] [possible values: off, always, before-first-solution]",
-      "opt:off:always:before-first-solution",
+      "Determines when the default search (VSIDS) applies phase-saving. [default: before-first-solution] [possible values: solution-guided, always, before-first-solution]",
+      "opt:solution-guided:always:before-first-solution",
       "before-first-solution"
     ],
     [
