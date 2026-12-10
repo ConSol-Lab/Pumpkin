@@ -119,9 +119,9 @@
     ],
     [
       "--restart-min-initial-conflicts",
-      "Indicates the minimum number of initial conflicts before the first restart can occur. [default: 10000] [possible values: int]",
+      "Indicates the minimum number of initial conflicts before the first restart can occur. [default: 1000] [possible values: int]",
       "int:0:18446744073709551615",
-      "10000"
+      "1000"
     ],
     [
       "--restart-lbd-coef",
