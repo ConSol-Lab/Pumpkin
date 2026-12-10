@@ -505,8 +505,8 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x, y],
-            ActivitySharing::Shared,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
         brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
         brancher.on_appearance_in_conflict_predicate(predicate!(x <= 4));
@@ -522,8 +522,11 @@ mod tests {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
 
-        let mut brancher =
-            AutonomousSearch::new_from_domains([x], ActivitySharing::Shared, PhaseSaving::Always);
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
         brancher.on_appearance_in_conflict_predicate(predicate!(x <= 4));
         brancher.on_unassign_integer(x, 7);
 
@@ -539,8 +542,8 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x],
-            ActivitySharing::Shared,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
         brancher.on_appearance_in_conflict_predicate(predicate!(x != 3));
 
@@ -557,8 +560,8 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x, y],
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
         brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
         brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
@@ -574,12 +577,12 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x],
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         let mut test_rng = TestRandom::default();
-        let predicate = predicate!(x >= 5);
+        let predicate = predicate!(x <= 4);
         brancher.on_appearance_in_conflict_predicate(predicate);
         let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
         assert_eq!(decision, Some(predicate));
@@ -630,8 +633,8 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x],
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         let mut test_rng = TestRandom {
@@ -657,8 +660,8 @@ mod tests {
 
         let mut brancher = AutonomousSearch::new_from_domains(
             [x],
-            ActivitySharing::Separate,
-            PhaseSaving::SolutionGuided,
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         let mut test_rng = TestRandom::default();
