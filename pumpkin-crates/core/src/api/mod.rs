@@ -51,6 +51,7 @@ pub mod variables {
     use crate::Solver;
     pub use crate::engine::Reason;
     pub use crate::engine::variables::AffineView;
+    pub use crate::engine::variables::DomainGeneratorIterator;
     pub use crate::engine::variables::DomainId;
     pub use crate::engine::variables::IntegerVariable;
     pub use crate::engine::variables::Literal;
@@ -90,6 +91,7 @@ pub mod termination {
     pub use crate::engine::termination::TerminationCondition;
     pub use crate::engine::termination::combinator::*;
     pub use crate::engine::termination::indefinite::*;
+    pub use crate::engine::termination::solution_limit::*;
     pub use crate::engine::termination::time_budget::*;
 }
 
@@ -104,6 +106,7 @@ pub mod predicates {
     //!
     //! In general, these [`Predicate`]s are used to represent propagations, explanations or
     //! decisions.
+    pub use crate::basic_types::DeletablePredicateIdGenerator;
     pub use crate::basic_types::PredicateIdGenerator;
     pub use crate::basic_types::PropositionalConjunction;
     pub use crate::engine::Lbd;

@@ -19,6 +19,8 @@ use crate::propagators::nogoods::Watcher;
 use crate::propagators::nogoods::arena_allocator::ArenaAllocator;
 use crate::propagators::nogoods::arena_allocator::NogoodIndex;
 use crate::pumpkin_assert_moderate;
+#[cfg(feature = "check-propagations")]
+use crate::pumpkin_assert_simple;
 use crate::state::PropagationStatusCP;
 use crate::state::PropagatorHandle;
 use crate::variables::DomainId;
@@ -199,7 +201,18 @@ impl PropagationMode {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
                 // We maintain the invariant that the first two predicates in a learned clause
-                // point to different variables; if this does not hold, then it is a "unit" nogood
+                // point to different variables; if this does not hold, then it is a "unit" nogood.
+                //
+                // Note that this is checked first since the predicates of a "unit" nogood are
+                // unassigned after backtracking to the root-level.
+                if nogood[0].get_domain() == nogood[1].get_domain() {
+                    pumpkin_assert_moderate!(
+                        context.get_checkpoint() == 0,
+                        "A unit nogood should have backtracked to the root-level"
+                    );
+                    return true;
+                }
+
                 pumpkin_assert_moderate!(
                     context.get_checkpoint_for_predicate(nogood[1]).unwrap()
                         >= nogood
@@ -212,13 +225,6 @@ impl PropagationMode {
                             .max()
                             .unwrap_or(0),
                 );
-                if nogood[0].get_domain() == nogood[1].get_domain() {
-                    pumpkin_assert_moderate!(
-                        context.get_checkpoint() == 0,
-                        "A unit nogood should have backtracked to the root-level"
-                    );
-                    return true;
-                }
             }
             PropagationMode::UnitPropagation => {}
         }
@@ -267,16 +273,25 @@ impl PropagationMode {
     ) -> bool {
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
-                let potential_domain = notification_engine.get_predicate(nogood[0]).get_domain();
+                // The nogood can be propagating if all of the predicates which are not true are
+                // over a single variable (i.e., the propagated variable).
+                //
+                // Note that the propagated variable is not necessarily the variable of the
+                // predicate at position 0; when a predicate over the propagated variable becomes
+                // true, the watchers can be updated such that a predicate over another variable is
+                // placed at position 0.
+                let mut propagated_domain = None;
                 for predicate_id in nogood {
-                    let predicate = notification_engine.get_predicate(*predicate_id);
-                    if predicate.get_domain() == potential_domain {
+                    if notification_engine.evaluate_predicate_id(*predicate_id, assignments)
+                        == Some(true)
+                    {
                         continue;
                     }
 
-                    if notification_engine.evaluate_predicate_id(*predicate_id, assignments)
-                        != Some(true)
-                    {
+                    let domain = notification_engine
+                        .get_predicate(*predicate_id)
+                        .get_domain();
+                    if *propagated_domain.get_or_insert(domain) != domain {
                         return false;
                     }
                 }
@@ -315,7 +330,7 @@ impl PropagationMode {
     )]
     #[allow(unused, reason = "Used when using feature flag")]
     pub(crate) fn add_permanent_nogood_non_unit(
-        &mut self,
+        &self,
         nogood: Vec<Predicate>,
         input_nogood: &[Predicate],
         inference_code: InferenceCode,
@@ -324,8 +339,7 @@ impl PropagationMode {
         nogood_info: &mut KeyedVec<NogoodIndex, NogoodInfo>,
         inference_codes: &mut KeyedVec<NogoodIndex, InferenceCode>,
         watch_lists: &mut KeyedVec<PredicateId, Vec<Watcher>>,
-        permanent_nogood_ids: &mut Vec<NogoodId>,
-        statistics: &mut NogoodPropagatorStatistics,
+        statistics: &NogoodPropagatorStatistics,
         propagation_buffer: &mut PropagationBuffer,
     ) {
         #[cfg(feature = "check-propagations")]
@@ -340,13 +354,40 @@ impl PropagationMode {
             .map(|predicate| context.get_id(*predicate))
             .collect::<Vec<_>>();
 
+        // A watcher is only notified when its predicate becomes true, so the watchers must be
+        // placed on predicates which are not yet true. The preprocessed nogood contains no true
+        // predicates, but the input nogood can contain predicates which are true at the root.
+        // Therefore, we move the first two predicates which are not true to the front.
+        #[cfg(feature = "check-propagations")]
+        {
+            let mut num_watchable = 0;
+            for index in 0..nogood.len() {
+                if num_watchable == 2 {
+                    break;
+                }
+                if !context.is_predicate_id_satisfied(nogood[index]) {
+                    nogood.swap(num_watchable, index);
+                    num_watchable += 1;
+                }
+            }
+
+            pumpkin_assert_simple!(
+                !context.is_predicate_id_satisfied(nogood[0])
+                    && !context.is_predicate_id_satisfied(nogood[1]),
+                "the watched predicates of a nogood should not be true"
+            );
+        }
+
         match self {
             PropagationMode::ExtendedNogoodPropagation => {
                 // We try to find a predicate with a different domain than the 0-th predicate;
-                // this is the invariant that we maintain for the watchers
+                // this is the invariant that we maintain for the watchers. The predicate should
+                // also not be true, which can only happen for the input nogood.
                 let other = nogood.iter().position(|&predicate_id| {
                     context.get_predicate(predicate_id).get_domain()
                         != context.get_predicate(nogood[0]).get_domain()
+                        && (cfg!(not(feature = "check-propagations"))
+                            || !context.is_predicate_id_satisfied(predicate_id))
                 });
 
                 let first_domain = context.get_predicate(nogood[0]).get_domain();
@@ -381,8 +422,6 @@ impl PropagationMode {
                         watcher,
                         watch_lists,
                     );
-
-                    permanent_nogood_ids.push(nogood_id);
                 } else {
                     // Otherwise, we treat it as a "unit" nogood and we perform propagation and
                     // then do not add the nogood to the database.
@@ -396,8 +435,6 @@ impl PropagationMode {
                 let nogood_id = nogood_predicates.insert(nogood);
                 let _ = nogood_info.push(NogoodInfo::new_permanent_nogood_info());
                 let _ = inference_codes.push(inference_code);
-
-                permanent_nogood_ids.push(nogood_id);
 
                 let watcher = Watcher {
                     nogood_id,

@@ -115,15 +115,19 @@ where
         let signed_lb = context.lower_bound(&self.signed);
         let signed_ub = context.upper_bound(&self.signed);
 
-        let signed_absolute_ub = i32::max(signed_lb.abs(), signed_ub.abs());
+        // Computed in u32, since the absolute value of `i32::MIN` does not fit in an i32. Such an
+        // upper bound is above every value of `absolute`, so it is not posted.
+        let signed_absolute_ub = u32::max(signed_lb.unsigned_abs(), signed_ub.unsigned_abs());
 
-        context.post(
-            predicate![self.absolute <= signed_absolute_ub],
-            (
-                conjunction!([self.signed >= signed_lb] & [self.signed <= signed_ub]),
-                &self.inference_code,
-            ),
-        )?;
+        if let Ok(signed_absolute_ub) = i32::try_from(signed_absolute_ub) {
+            context.post(
+                predicate![self.absolute <= signed_absolute_ub],
+                (
+                    conjunction!([self.signed >= signed_lb] & [self.signed <= signed_ub]),
+                    &self.inference_code,
+                ),
+            )?;
+        }
 
         if signed_lb > 0 {
             context.post(
@@ -133,9 +137,14 @@ where
                     &self.inference_code,
                 ),
             )?;
-        } else if signed_ub < 0 {
+        } else if signed_ub < 0
+            && let Some(signed_ub_absolute) = signed_ub.checked_abs()
+        {
+            // The absolute value of `i32::MIN` does not fit in an i32, so no value of `absolute`
+            // is large enough. Then the conflict is found by propagating the upper bound of
+            // `absolute` to `signed` below.
             context.post(
-                predicate![self.absolute >= signed_ub.abs()],
+                predicate![self.absolute >= signed_ub_absolute],
                 (
                     conjunction!([self.signed <= signed_ub]),
                     &self.inference_code,
@@ -426,6 +435,44 @@ mod tests {
         state.propagate_to_fixed_point().expect("no empty domains");
 
         state.assert_bounds(absolute, 0, 4);
+    }
+
+    #[test]
+    fn absolute_upper_bound_beyond_i32_range_is_not_propagated() {
+        let mut state = State::default();
+
+        // The absolute value of `i32::MIN` does not fit in an i32.
+        let signed = state.new_interval_variable(i32::MIN, 10, None);
+        let absolute = state.new_interval_variable(0, i32::MAX, None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(AbsoluteValueArgs {
+            signed,
+            absolute,
+            constraint_tag,
+        });
+        state.propagate_to_fixed_point().expect("no empty domains");
+
+        state.assert_bounds(absolute, 0, i32::MAX);
+    }
+
+    #[test]
+    fn signed_fixed_to_i32_min_is_a_conflict() {
+        let mut state = State::default();
+
+        // The absolute value of `i32::MIN` does not fit in an i32.
+        let signed = state.new_interval_variable(i32::MIN, i32::MIN, None);
+        let absolute = state.new_interval_variable(0, i32::MAX, None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(AbsoluteValueArgs {
+            signed,
+            absolute,
+            constraint_tag,
+        });
+        let _ = state
+            .propagate_to_fixed_point()
+            .expect_err("expected a conflict");
     }
 
     #[test]

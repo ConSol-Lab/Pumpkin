@@ -223,8 +223,7 @@ fn edge_finding<Var: IntegerVariable, SortedTaskVar: IntegerVariable>(
                 // lower-bound to be after `ECT_{Theta}`
                 if new_bound > context.lower_bound(&tasks[i.index()].start_time) {
                     // Propagate
-                    let propagated_variable = &tasks[i.index()].start_time;
-                    let propagated_predicate = predicate!(propagated_variable >= new_bound);
+                    let propagated_predicate = predicate!(tasks[i.index()].start_time >= new_bound);
                     context.post(
                         propagated_predicate,
                         (
@@ -264,7 +263,7 @@ fn edge_finding<Var: IntegerVariable, SortedTaskVar: IntegerVariable>(
 /// - \[2\] R. A. Vasile, ‘Evaluating the Impact of Explanations on the Performance of an
 ///   Edge-Finding Propagator’.
 fn create_conflict_explanation<Var: IntegerVariable>(
-    theta_lambda_tree: &mut ThetaLambdaTree<Var>,
+    theta_lambda_tree: &ThetaLambdaTree<Var>,
     context: &PropagationContext,
     lct: i32,
 ) -> PropositionalConjunction {
@@ -329,7 +328,7 @@ fn create_conflict_explanation<Var: IntegerVariable>(
 fn create_propagation_explanation<'a, Var: IntegerVariable>(
     original_tasks: &'a [DisjunctiveTask<Var>],
     propagated_task_id: LocalId,
-    theta_lambda_tree: &mut ThetaLambdaTree<Var>,
+    theta_lambda_tree: &ThetaLambdaTree<Var>,
     context: &'a PropagationContext,
     new_bound: i32,
     lct_j: i32,

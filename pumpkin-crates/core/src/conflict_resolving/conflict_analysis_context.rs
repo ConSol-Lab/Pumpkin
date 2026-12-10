@@ -4,8 +4,6 @@ use crate::Random;
 use crate::basic_types::StoredConflictInfo;
 use crate::branching::Brancher;
 #[cfg(doc)]
-use crate::branching::branchers::autonomous_search::AutonomousSearch;
-#[cfg(doc)]
 use crate::conflict_resolving::ConflictResolver;
 use crate::conflict_resolving::LearnedNogood;
 use crate::containers::HashMap;
@@ -75,6 +73,11 @@ impl ConflictAnalysisContext<'_> {
     /// returned.
     pub fn post(&mut self, predicate: Predicate) -> Result<bool, EmptyDomainConflict> {
         self.state.post(predicate)
+    }
+
+    /// Create a new checkpoint (see [`State::new_checkpoint`]).
+    pub fn new_checkpoint(&mut self) {
+        self.state.new_checkpoint()
     }
 
     /// Restore to the given checkpoint.
@@ -271,7 +274,7 @@ impl ConflictAnalysisContext<'_> {
     /// Informs the used [`Brancher`] that the provided `predicate` appeared during conflict
     /// analysis.
     ///
-    /// This is used by [`Brancher`]s such as [`AutonomousSearch`] to guide the search.
+    /// This is used by [`Brancher`]s (e.g. VSIDS-based branchers) to guide the search.
     pub fn predicate_appeared_in_conflict(&mut self, predicate: Predicate) {
         self.brancher.on_appearance_in_conflict_predicate(predicate);
     }
@@ -297,13 +300,17 @@ impl ConflictAnalysisContext<'_> {
 
         let constraint_tag = self.log_deduction(learned_nogood.predicates.iter().copied());
 
-        let inference_code = self.state.add_inference_checker(
-            constraint_tag,
-            NogoodLabel,
-            NogoodChecker {
-                nogood: learned_nogood.predicates.clone().into(),
-            },
-        );
+        let inference_code = if cfg!(feature = "check-propagations") {
+            self.state.add_inference_checker(
+                constraint_tag,
+                NogoodLabel,
+                NogoodChecker {
+                    nogood: learned_nogood.predicates.clone().into(),
+                },
+            )
+        } else {
+            InferenceCode::new(constraint_tag, NogoodLabel)
+        };
 
         self.restore_to(learned_nogood.backtrack_level);
 
@@ -376,10 +383,10 @@ impl ConflictAnalysisContext<'_> {
                     // It could be the case that we attempt to get the reason for the predicate
                     // [x >= v] but that the corresponding unit nogood idea is the one for the
                     // predicate [x == v]
-                    let domain_id = predicate.get_domain();
                     let right_hand_side = predicate.get_right_hand_side();
 
-                    unit_nogood_inference_codes.get(&predicate!(domain_id == right_hand_side))
+                    unit_nogood_inference_codes
+                        .get(&predicate!(predicate.get_domain() == right_hand_side))
                 });
 
                 if let Some(unit_ic) = unit_ic {
@@ -461,7 +468,7 @@ impl ConflictAnalysisContext<'_> {
                 // We lift so that it is the most general upper-bound possible while still causing
                 // the empty domain
                 empty_domain_reason.push(predicate!(
-                    conflict_domain <= conflict.trigger_predicate.get_right_hand_side() - 1
+                    conflict_domain < conflict.trigger_predicate.get_right_hand_side()
                 ));
             }
             PredicateType::UpperBound => {
@@ -471,7 +478,7 @@ impl ConflictAnalysisContext<'_> {
                 // We lift so that it is the most general lower-bound possible while still causing
                 // the empty domain
                 empty_domain_reason.push(predicate!(
-                    conflict_domain >= conflict.trigger_predicate.get_right_hand_side() + 1
+                    conflict_domain > conflict.trigger_predicate.get_right_hand_side()
                 ));
             }
             PredicateType::NotEqual => {
@@ -489,7 +496,7 @@ impl ConflictAnalysisContext<'_> {
                     // We lift so that it is the most general lower-bound possible while still
                     // causing the empty domain
                     empty_domain_reason.push(predicate!(
-                        conflict_domain >= conflict.trigger_predicate.get_right_hand_side() + 1
+                        conflict_domain > conflict.trigger_predicate.get_right_hand_side()
                     ));
                 } else if conflict.trigger_predicate.get_right_hand_side() > old_upper_bound {
                     // 2) The assigned value was larger than the upper-bound
@@ -497,7 +504,7 @@ impl ConflictAnalysisContext<'_> {
                     // We lift so that it is the most general upper-bound possible while still
                     // causing the empty domain
                     empty_domain_reason.push(predicate!(
-                        conflict_domain <= conflict.trigger_predicate.get_right_hand_side() - 1
+                        conflict_domain < conflict.trigger_predicate.get_right_hand_side()
                     ));
                 } else {
                     // 3) The assigned value was equal to a hole in the domain

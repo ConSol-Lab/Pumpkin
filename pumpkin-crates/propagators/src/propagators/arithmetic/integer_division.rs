@@ -344,8 +344,13 @@ fn propagate_upper_bounds<VA: IntegerVariable, VB: IntegerVariable, VC: IntegerV
     // numerator + 1 <= (rhs.max + 1) * denominator.max
     // numerator <= (rhs.max + 1) * denominator.max - 1
     // Note that we use rhs_max here rather than the new upper-bound, this appears to be a heuristic
-    let new_max_numerator = (rhs_max + 1) * denominator_max - 1;
-    if numerator_max > new_max_numerator {
+    //
+    // Computed in i64, since `(rhs_max + 1) * denominator_max` need not fit in an i32.
+    let new_max_numerator = (rhs_max as i64 + 1) * denominator_max as i64 - 1;
+    if numerator_max as i64 > new_max_numerator {
+        // Since `rhs_max >= 0` and `denominator_max >= 1`, the new bound lies between 0 and
+        // `numerator_max`, hence it fits in an i32.
+        let new_max_numerator = new_max_numerator as i32;
         context.post(
             predicate![numerator <= new_max_numerator],
             (
@@ -495,6 +500,7 @@ mod tests {
     use pumpkin_core::state::State;
 
     use super::*;
+    use crate::StateExt;
 
     #[test]
     fn detects_conflicts() {
@@ -512,6 +518,26 @@ mod tests {
         });
 
         let _ = state.propagate_to_fixed_point().unwrap_err();
+    }
+
+    #[test]
+    fn numerator_upper_bound_beyond_i32_range_is_not_propagated() {
+        let mut state = State::default();
+        // `(ub(rhs) + 1) * ub(denominator)` is 3e9, which does not fit in an i32.
+        let numerator = state.new_interval_variable(0, 10, None);
+        let denominator = state.new_interval_variable(1, 1_500_000_000, None);
+        let rhs = state.new_interval_variable(0, 1, None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(DivisionArgs {
+            numerator,
+            denominator,
+            rhs,
+            constraint_tag,
+        });
+        state.propagate_to_fixed_point().expect("no empty domains");
+
+        state.assert_bounds(numerator, 0, 10);
     }
 
     #[test]
