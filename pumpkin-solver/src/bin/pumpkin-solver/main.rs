@@ -26,6 +26,8 @@ use parsers::dimacs::SolverArgs;
 use parsers::dimacs::SolverDimacsSink;
 use parsers::dimacs::parse_cnf;
 use pumpkin_branching::DefaultBrancher;
+use pumpkin_branching::branching::autonomous_search::ActivitySharing;
+use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_conflict_resolvers::resolvers::AnalysisMode;
 use pumpkin_conflict_resolvers::resolvers::NoLearningResolver;
 use pumpkin_conflict_resolvers::resolvers::ResolutionResolver;
@@ -226,6 +228,31 @@ struct Args {
         verbatim_doc_comment
     )]
     free_search: bool,
+
+    /// Disables sharing the activity of a predicate and its negation in the default search
+    /// (VSIDS).
+    ///
+    /// By default, `[x <= v]` and `[x >= v + 1]` share an activity, as do `[x == v]` and
+    /// `[x != v]`; before the first solution is found, `[x <= v]` and
+    /// `[x == v]` are decided upon.
+    #[arg(
+        help_heading = "Search",
+        long = "no-vsids-shared-activity",
+        verbatim_doc_comment
+    )]
+    no_vsids_shared_activity: bool,
+
+    /// Determines when the default search (VSIDS) applies phase-saving.
+    ///
+    /// This is not phase-saving in the SAT sense, rather, it checks the predicate against the
+    /// value to which a variable was last-assigned.
+    #[arg(
+        help_heading = "Search",
+        long = "vsids-phase-saving",
+        value_enum,
+        default_value_t
+    )]
+    vsids_phase_saving: PhaseSaving,
 
     /// Determines the conflict resolver.
     #[arg(
@@ -785,6 +812,12 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -807,6 +840,12 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -833,6 +872,12 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -859,6 +904,12 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,
@@ -885,6 +936,12 @@ fn run() -> PumpkinResult<()> {
                 time_limit,
                 FlatZincOptions {
                     free_search: args.free_search,
+                    vsids_activity_sharing: if args.no_vsids_shared_activity {
+                        ActivitySharing::Separate
+                    } else {
+                        ActivitySharing::Shared
+                    },
+                    vsids_phase_saving: args.vsids_phase_saving,
                     all_solutions: args.all_solutions,
                     intermediate_solutions: args.intermediate_solutions,
                     num_solutions: args.num_solutions,

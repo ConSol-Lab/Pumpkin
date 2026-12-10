@@ -6,10 +6,12 @@ use pumpkin_core::branching::Brancher;
 use pumpkin_core::branching::BrancherEvent;
 use pumpkin_core::branching::SelectionContext;
 use pumpkin_core::containers::KeyValueHeap;
+use pumpkin_core::containers::KeyedVec;
 use pumpkin_core::containers::StorageKey;
 use pumpkin_core::create_statistics_struct;
 use pumpkin_core::predicates::DeletablePredicateIdGenerator;
 use pumpkin_core::predicates::Predicate;
+use pumpkin_core::predicates::PredicateType;
 use pumpkin_core::propagation::PredicateId;
 use pumpkin_core::propagation::ReadDomains;
 use pumpkin_core::results::Solution;
@@ -100,6 +102,44 @@ pub struct AutonomousSearch<BackupBrancher> {
     /// This is used to prevent unnecessary work when [`AutonomousSearch::synchronise`] is called
     /// multiple times in a row without a call to [`AutonomousSearch::next_decision`].
     should_synchronise: bool,
+    /// Whether a predicate and its negation share a single activity (see [`ActivitySharing`]).
+    activity_sharing: ActivitySharing,
+    /// When the polarity is determined by the value to which a variable was last fixed before it
+    /// was unassigned (see [`PhaseSaving`]).
+    phase_saving: PhaseSaving,
+    /// The value to which every variable was last fixed before it was unassigned, if any.
+    last_fixed_values: KeyedVec<DomainId, Option<i32>>,
+}
+
+/// Whether [`AutonomousSearch`] lets a predicate and its negation share a single activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivitySharing {
+    /// A predicate and its negation share a single activity (similar to Chuffed): `[x <= v]` and
+    /// `[x >= v + 1]` share an activity, as do `[x == v]` and `[x != v]`.
+    ///
+    /// The activity is stored for `[x <= v]` and `[x == v]`; if there is no best-known solution,
+    /// then these are the predicates which are decided upon.
+    #[default]
+    Shared,
+    /// Every predicate has its own activity.
+    Separate,
+}
+
+/// When [`AutonomousSearch`] determines the polarity of a decision by the value to which its
+/// variable was last fixed before backtracking (phase saving).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum PhaseSaving {
+    /// The polarity is determined by the best-known solution only.
+    ///
+    /// If there is no solution, then the predicate for which the activity is stored is returned.
+    SolutionGuided,
+    /// The saved value is used whenever there is one; otherwise the best-known solution is used.
+    Always,
+    /// The saved value is used until the first solution is found; afterwards the best-known
+    /// solution is used.
+    #[default]
+    BeforeFirstSolution,
 }
 
 create_statistics_struct!(AutonomousSearchStatistics {
@@ -124,13 +164,29 @@ impl DefaultBrancher {
     /// If there are no more predicates left to select, this [`Brancher`] switches to
     /// [`RandomSelector`] with [`RandomSplitter`].
     ///
-    /// The `domains` are the variables which are considered by the backup
-    /// [`RandomSelector`]; typically this is [`Solver::get_domains`].
+    /// All variables in the `solver` are considered by the backup [`RandomSelector`].
+    ///
+    /// Uses the default [`ActivitySharing`] and [`PhaseSaving`]; see
+    /// [`DefaultBrancher::with_options`] to configure these.
     pub fn default_over_all_variables(solver: &Solver) -> DefaultBrancher {
-        Self::new_from_domains(solver.get_domains())
+        Self::with_options(solver, ActivitySharing::default(), PhaseSaving::default())
     }
 
-    pub(crate) fn new_from_domains(domains: impl IntoIterator<Item = DomainId>) -> DefaultBrancher {
+    /// Creates a new instance as in [`DefaultBrancher::default_over_all_variables`], with the
+    /// provided `activity_sharing` and `phase_saving` (see [`AutonomousSearch::new`]).
+    pub fn with_options(
+        solver: &Solver,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
+    ) -> DefaultBrancher {
+        Self::new_from_domains(solver.get_domains(), activity_sharing, phase_saving)
+    }
+
+    pub(crate) fn new_from_domains(
+        domains: impl IntoIterator<Item = DomainId>,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
+    ) -> DefaultBrancher {
         AutonomousSearch {
             predicate_id_info: DeletablePredicateIdGenerator::default(),
             heap: KeyValueHeap::default(),
@@ -140,6 +196,9 @@ impl DefaultBrancher {
             decay_factor: DEFAULT_VSIDS_DECAY_FACTOR,
             best_known_solution: None,
             should_synchronise: false,
+            activity_sharing,
+            phase_saving,
+            last_fixed_values: KeyedVec::default(),
             backup_brancher: IndependentVariableValueBrancher::new(
                 RandomSelector::new(domains),
                 RandomSplitter,
@@ -159,7 +218,17 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     /// `0.95` for the decay factor and `0.0` for the initial VSIDS value).
     ///
     /// Uses the `backup_brancher` in case there are no more predicates to be selected by VSIDS.
-    pub fn new(backup_brancher: BackupSelector) -> Self {
+    ///
+    /// `activity_sharing` determines whether a predicate and its negation share a single activity;
+    /// see [`ActivitySharing`].
+    ///
+    /// `phase_saving` determines when the polarity of decisions is determined by the value to
+    /// which their variable was last fixed before it was unassigned; see [`PhaseSaving`].
+    pub fn new(
+        backup_brancher: BackupSelector,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
+    ) -> Self {
         AutonomousSearch {
             predicate_id_info: DeletablePredicateIdGenerator::default(),
             heap: KeyValueHeap::default(),
@@ -169,8 +238,41 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
             decay_factor: DEFAULT_VSIDS_DECAY_FACTOR,
             best_known_solution: None,
             should_synchronise: false,
+            activity_sharing,
+            phase_saving,
+            last_fixed_values: KeyedVec::default(),
             backup_brancher,
             statistics: Default::default(),
+        }
+    }
+
+    /// Returns the value to which the variable of `predicate` was last fixed, if phase saving
+    /// applies.
+    fn phase_saving_value(&self, predicate: Predicate) -> Option<i32> {
+        let applies = match self.phase_saving {
+            PhaseSaving::SolutionGuided => false,
+            PhaseSaving::Always => true,
+            PhaseSaving::BeforeFirstSolution => self.best_known_solution.is_none(),
+        };
+
+        if !applies {
+            return None;
+        }
+
+        self.last_fixed_values
+            .get(predicate.get_domain())
+            .copied()
+            .flatten()
+    }
+
+    /// Returns the predicate whose activity is bumped when `predicate` is bumped.
+    fn predicate_holding_activity(&self, predicate: Predicate) -> Predicate {
+        if self.activity_sharing == ActivitySharing::Separate {
+            return predicate;
+        }
+        match predicate.get_predicate_type() {
+            PredicateType::UpperBound | PredicateType::Equal => predicate,
+            PredicateType::LowerBound | PredicateType::NotEqual => !predicate,
         }
     }
 
@@ -185,6 +287,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     /// Bumps the activity of a predicate by [`Vsids::increment`].
     /// Used when a predicate is encountered during a conflict.
     fn bump_activity(&mut self, predicate: Predicate) {
+        let predicate = self.predicate_holding_activity(predicate);
         self.statistics.num_predicates_added +=
             (!self.predicate_id_info.has_id_for_predicate(predicate)) as usize;
         let id = self.predicate_id_info.get_id(predicate);
@@ -248,6 +351,15 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     /// For example, if we have found the solution `x = 5` then the call `determine_polarity([x >=
     /// 3])` would return `true`.
     fn determine_polarity(&self, predicate: Predicate) -> Predicate {
+        // First, we check whether there is a saved value to consider from phase-saving.
+        if let Some(value) = self.phase_saving_value(predicate) {
+            return if predicate.evaluate(value) {
+                predicate
+            } else {
+                !predicate
+            };
+        }
+
         if let Some(solution) = &self.best_known_solution {
             // We have a solution
             if !solution.contains_domain_id(predicate.get_domain()) {
@@ -344,6 +456,10 @@ impl<BackupBrancher: Brancher> Brancher for AutonomousSearch<BackupBrancher> {
     }
 
     fn on_unassign_integer(&mut self, variable: DomainId, value: i32) {
+        if self.phase_saving != PhaseSaving::SolutionGuided {
+            self.last_fixed_values.accomodate(variable, None);
+            self.last_fixed_values[variable] = Some(value);
+        }
         self.backup_brancher.on_unassign_integer(variable, value)
     }
 
@@ -360,6 +476,10 @@ impl<BackupBrancher: Brancher> Brancher for AutonomousSearch<BackupBrancher> {
             BrancherEvent::AppearanceInConflictPredicate,
         ]
         .into_iter()
+        .chain(
+            (self.phase_saving != PhaseSaving::SolutionGuided)
+                .then_some(BrancherEvent::UnassignInteger),
+        )
         .chain(self.backup_brancher.subscribe_to_events())
         .collect()
     }
@@ -372,8 +492,65 @@ mod tests {
     use pumpkin_core::predicate;
     use pumpkin_core::state::State;
 
+    use super::ActivitySharing;
     use super::AutonomousSearch;
+    use super::PhaseSaving;
     use crate::testing::TestRandom;
+
+    #[test]
+    fn shared_activity_bumps_negation_and_decides_upper_bound() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+        let y = state.new_interval_variable(0, 10, None);
+
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x, y],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
+        brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
+        brancher.on_appearance_in_conflict_predicate(predicate!(x <= 4));
+        brancher.on_appearance_in_conflict_predicate(predicate!(y != 3));
+
+        let mut test_rng = TestRandom::default();
+        let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
+        assert_eq!(decision, Some(predicate!(x <= 4)));
+    }
+
+    #[test]
+    fn phase_saving_decides_saved_value() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
+        brancher.on_appearance_in_conflict_predicate(predicate!(x <= 4));
+        brancher.on_unassign_integer(x, 7);
+
+        let mut test_rng = TestRandom::default();
+        let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
+        assert_eq!(decision, Some(predicate!(x >= 5)));
+    }
+
+    #[test]
+    fn shared_activity_decides_equality() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
+        brancher.on_appearance_in_conflict_predicate(predicate!(x != 3));
+
+        let mut test_rng = TestRandom::default();
+        let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
+        assert_eq!(decision, Some(predicate!(x == 3)));
+    }
 
     #[test]
     fn brancher_picks_bumped_values() {
@@ -381,7 +558,11 @@ mod tests {
         let x = state.new_interval_variable(0, 10, None);
         let y = state.new_interval_variable(-10, 0, None);
 
-        let mut brancher = AutonomousSearch::new_from_domains([x, y]);
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x, y],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
         brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
         brancher.on_appearance_in_conflict_predicate(predicate!(x >= 5));
         brancher.on_appearance_in_conflict_predicate(predicate!(y >= -5));
@@ -394,10 +575,14 @@ mod tests {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
 
-        let mut brancher = AutonomousSearch::new_from_domains([x]);
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
 
         let mut test_rng = TestRandom::default();
-        let predicate = predicate!(x >= 5);
+        let predicate = predicate!(x <= 4);
         brancher.on_appearance_in_conflict_predicate(predicate);
         let decision = brancher.next_decision(&mut SelectionContext::new(&state, &mut test_rng));
         assert_eq!(decision, Some(predicate));
@@ -446,7 +631,11 @@ mod tests {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
 
-        let mut brancher = AutonomousSearch::new_from_domains([x]);
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
 
         let mut test_rng = TestRandom {
             integers: vec![2],
@@ -469,7 +658,11 @@ mod tests {
             .post(predicate!(x == 7))
             .expect("Expected posting the predicate to not result in an empty domain");
 
-        let mut brancher = AutonomousSearch::new_from_domains([x]);
+        let mut brancher = AutonomousSearch::new_from_domains(
+            [x],
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
 
         let mut test_rng = TestRandom::default();
         let solution = SelectionContext::new(&state, &mut test_rng).solution();

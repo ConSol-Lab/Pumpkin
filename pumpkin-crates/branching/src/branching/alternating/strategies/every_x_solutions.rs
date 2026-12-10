@@ -60,6 +60,8 @@ mod tests {
     use crate::DefaultBrancher;
     use crate::branching::alternating::alternating_brancher::AlternatingBrancher;
     use crate::branching::alternating::strategies::every_x_solutions::EveryXSolutions;
+    use crate::branching::autonomous_search::ActivitySharing;
+    use crate::branching::autonomous_search::PhaseSaving;
 
     #[test]
     fn test_every_other_solution() {
@@ -68,6 +70,8 @@ mod tests {
             &solver,
             DefaultBrancher::default_over_all_variables(&solver),
             EveryXSolutions::new(2),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         let empty_solution = Solution::default();
