@@ -105,7 +105,7 @@ pub struct AutonomousSearch<BackupBrancher> {
     /// was unassigned (see [`PhaseSaving`]).
     phase_saving: PhaseSaving,
     /// The value to which every variable was last fixed before it was unassigned, if any.
-    saved_values: KeyedVec<DomainId, Option<i32>>,
+    last_fixed_values: KeyedVec<DomainId, Option<i32>>,
 }
 
 /// Whether [`AutonomousSearch`] lets a predicate and its negation share a single activity.
@@ -195,7 +195,7 @@ impl DefaultBrancher {
             should_synchronise: false,
             activity_sharing,
             phase_saving,
-            saved_values: KeyedVec::default(),
+            last_fixed_values: KeyedVec::default(),
             backup_brancher: IndependentVariableValueBrancher::new(
                 RandomSelector::new(domains),
                 RandomSplitter,
@@ -237,7 +237,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
             should_synchronise: false,
             activity_sharing,
             phase_saving,
-            saved_values: KeyedVec::default(),
+            last_fixed_values: KeyedVec::default(),
             backup_brancher,
             statistics: Default::default(),
         }
@@ -245,7 +245,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
 
     /// Returns the value to which the variable of `predicate` was last fixed, if phase saving
     /// applies.
-    fn saved_value(&self, predicate: Predicate) -> Option<i32> {
+    fn phase_saving_value(&self, predicate: Predicate) -> Option<i32> {
         let applies = match self.phase_saving {
             PhaseSaving::SolutionGuided => false,
             PhaseSaving::Always => true,
@@ -256,7 +256,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
             return None;
         }
 
-        self.saved_values
+        self.last_fixed_values
             .get(predicate.get_domain())
             .copied()
             .flatten()
@@ -349,7 +349,7 @@ impl<BackupSelector> AutonomousSearch<BackupSelector> {
     /// 3])` would return `true`.
     fn determine_polarity(&self, predicate: Predicate) -> Predicate {
         // First, we check whether there is a saved value to consider from phase-saving.
-        if let Some(value) = self.saved_value(predicate) {
+        if let Some(value) = self.phase_saving_value(predicate) {
             return if predicate.is_true_if_assigned_to(value) {
                 predicate
             } else {
@@ -452,8 +452,8 @@ impl<BackupBrancher: Brancher> Brancher for AutonomousSearch<BackupBrancher> {
 
     fn on_unassign_integer(&mut self, variable: DomainId, value: i32) {
         if self.phase_saving != PhaseSaving::SolutionGuided {
-            self.saved_values.accomodate(variable, None);
-            self.saved_values[variable] = Some(value);
+            self.last_fixed_values.accomodate(variable, None);
+            self.last_fixed_values[variable] = Some(value);
         }
         self.backup_brancher.on_unassign_integer(variable, value)
     }
