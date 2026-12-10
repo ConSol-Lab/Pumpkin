@@ -229,13 +229,11 @@ struct Args {
     free_search: bool,
 
     /// Disables sharing the activity of a predicate and its negation in the default search
-    /// (VSIDS) for FlatZinc instances.
+    /// (VSIDS).
     ///
     /// By default, `[x <= v]` and `[x >= v + 1]` share an activity, as do `[x == v]` and
-    /// `[x != v]` (similar to Chuffed); before the first solution is found, `[x <= v]` and
-    /// `[x == v]` are decided upon. This applies both to the default search used during free
-    /// search and to the default search which fixes the variables not covered by the search
-    /// annotation.
+    /// `[x != v]`; before the first solution is found, `[x <= v]` and
+    /// `[x == v]` are decided upon.
     #[arg(
         help_heading = "Search",
         long = "no-vsids-shared-activity",
@@ -243,10 +241,10 @@ struct Args {
     )]
     no_vsids_shared_activity: bool,
 
-    /// Determines when the default search (VSIDS) for FlatZinc instances decides on the polarity
-    /// which is consistent with the value to which the variable was last fixed before
-    /// backtracking (phase saving); otherwise, the polarity is consistent with the best-known
-    /// solution.
+    /// Determines when the default search (VSIDS) applies phase-saving.
+    ///
+    /// This is not phase-saving in the SAT sense, rather, it checks the predicate against the
+    /// value to which a variable was last-assigned.
     #[arg(
         help_heading = "Search",
         long = "vsids-phase-saving",
