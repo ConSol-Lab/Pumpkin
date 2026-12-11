@@ -41,6 +41,7 @@ use crate::propagation::store::PropagatorStore;
 use crate::pumpkin_assert_advanced;
 use crate::pumpkin_assert_eq_simple;
 use crate::pumpkin_assert_extreme;
+use crate::pumpkin_assert_moderate;
 use crate::pumpkin_assert_simple;
 use crate::results::SolutionReference;
 use crate::state::Conflict;
@@ -304,14 +305,34 @@ impl State {
     pub fn is_on_trail(&self, predicate: Predicate) -> bool {
         let trail_position = self.trail_position(predicate);
 
-        trail_position.is_some_and(|trail_position| {
-            self.assignments.trail[trail_position].predicate == predicate
-        })
+        trail_position.is_some_and(|trail_position| self.is_on_trail_at(predicate, trail_position))
     }
 
-    /// Returns whether the trail position of the provided [`Predicate`].
+    /// Returns whether the provided [`Predicate`] is explicitly on the trail, given that
+    /// `trail_position` is its trail position (see [`State::trail_position`]).
+    ///
+    /// This is the same as [`State::is_on_trail`], but it avoids looking up the trail position
+    /// again if it is already known.
+    ///
+    /// # Panics
+    /// If `trail_position` is not a position on the trail.
+    pub fn is_on_trail_at(&self, predicate: Predicate, trail_position: usize) -> bool {
+        self.assignments.trail[trail_position].covers(predicate)
+    }
+
+    /// Returns the trail position of the provided [`Predicate`], or [`None`] if it is not true.
     pub fn trail_position(&self, predicate: Predicate) -> Option<usize> {
         self.assignments.get_trail_position(&predicate)
+    }
+
+    /// Returns the checkpoint and the trail position at which the provided [`Predicate`] became
+    /// true, or [`None`] if it is not true.
+    ///
+    /// This is the same as calling [`State::get_checkpoint_for_predicate`] and
+    /// [`State::trail_position`], but it only looks up the predicate once.
+    pub fn checkpoint_and_trail_position(&self, predicate: Predicate) -> Option<(usize, usize)> {
+        self.assignments
+            .get_checkpoint_and_trail_position(&predicate)
     }
 }
 
@@ -754,11 +775,11 @@ impl State {
                 &mut reason_buffer,
             );
 
-            self.run_checker(
-                std::mem::take(&mut reason_buffer),
-                Some(entry.predicate),
-                &inference_code,
-            );
+            // A trail entry which removes a range of values propagates a disequality predicate
+            // for every removed value.
+            for propagated in entry.propagated_predicates() {
+                self.run_checker(reason_buffer.clone(), Some(propagated), &inference_code);
+            }
         }
     }
 
@@ -884,13 +905,40 @@ impl State {
     /// All the predicates appended to the `reason_buffer` will evaluate to `true`. The buffer
     /// is _not_ cleared before predicates are appended.
     ///
-    /// If the provided predicate is not true, then this method will panic.
+    /// # Panics
+    /// If the provided predicate is not true.
     pub fn get_propagation_reason(
         &mut self,
         predicate: Predicate,
         reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
         current_nogood: CurrentNogood<'_>,
     ) -> Option<InferenceCode> {
+        let trail_position = self
+            .assignments
+            .get_trail_position(&predicate)
+            .unwrap_or_else(|| panic!("The predicate {predicate:?} must be true during conflict analysis. Bounds were {},{}", self.lower_bound(predicate.get_domain()), self.upper_bound(predicate.get_domain())));
+
+        self.get_propagation_reason_at(predicate, trail_position, reason_buffer, current_nogood)
+    }
+
+    /// The same as [`State::get_propagation_reason`], given that `trail_position` is the trail
+    /// position of the provided [`Predicate`] (see [`State::trail_position`]).
+    /// This avoids looking up a trail position that is already known, e.g., during conflict
+    /// analysis.
+    ///
+    /// # Panics
+    /// If `trail_position` is not a position on the trail.
+    pub fn get_propagation_reason_at(
+        &mut self,
+        predicate: Predicate,
+        trail_position: usize,
+        reason_buffer: &mut (impl Extend<Predicate> + AsRef<[Predicate]>),
+        current_nogood: CurrentNogood<'_>,
+    ) -> Option<InferenceCode> {
+        pumpkin_assert_moderate!(
+            self.assignments.get_trail_position(&predicate) == Some(trail_position)
+        );
+
         // TODO: this function could be put into the reason store
 
         // Note that this function can only be called with propagations, and never decision
@@ -906,20 +954,19 @@ impl State {
         // there would be only one predicate from the current checkpoint. For this
         // reason, it is safe to assume that in the following, that any input predicate is
         // indeed a propagated predicate.
-        if self.assignments.is_initial_bound(predicate) {
+        if self
+            .assignments
+            .is_initial_bound_at(predicate, trail_position)
+        {
             return None;
         }
-
-        let trail_position = self
-            .assignments
-            .get_trail_position(&predicate)
-            .unwrap_or_else(|| panic!("The predicate {predicate:?} must be true during conflict analysis. Bounds were {},{}", self.lower_bound(predicate.get_domain()), self.upper_bound(predicate.get_domain())));
 
         let trail_entry = self.assignments.get_trail_entry(trail_position);
 
         // We distinguish between three cases:
-        // 1) The predicate is explicitly present on the trail.
-        if trail_entry.predicate == predicate {
+        // 1) The predicate is explicitly present on the trail (possibly as one of the values
+        //    removed by a trail entry which removes a range of values).
+        if trail_entry.covers(predicate) {
             let reason_ref = trail_entry.reason?;
 
             let explanation_context = ExplanationContext::new(
@@ -963,31 +1010,31 @@ impl State {
                     if trail_lower_bound > input_lower_bound {
                         reason_buffer.extend(std::iter::once(trail_entry.predicate));
                     }
-                    // Otherwise, the input bound is strictly greater than the trailed
-                    // bound. This means the reason is due to holes in the domain.
+                    // Otherwise, the input lower bound is strictly greater than the trail lower
+                    // bound.
+                    // This means that the lower bound skipped over removed values.
                     else {
                         // Note that the bounds cannot be equal.
                         // If the bound were equal, the predicate would be explicitly on the
                         // trail, so we would have detected this case earlier.
                         pumpkin_assert_simple!(trail_lower_bound < input_lower_bound);
 
-                        // The reason for the propagation of the input predicate [x >= a] is
-                        // because [x >= a-1] & [x != a]. Conflict analysis will then
-                        // recursively decompose these further.
-
-                        // Note that we do not need to worry about decreasing the lower
-                        // bounds so much so that it reaches its root lower bound, for which
-                        // there is no reason since it is given as input to the problem.
-                        // We cannot reach the original lower bound since in the 1uip, we
-                        // only look for reasons for predicates from the current decision
-                        // level, and we never look for reasons at the root level.
-
-                        let one_less_bound_predicate =
-                            predicate!(domain_id >= input_lower_bound - 1);
-
-                        let not_equals_predicate = predicate!(domain_id != input_lower_bound - 1);
-                        reason_buffer.extend(std::iter::once(one_less_bound_predicate));
-                        reason_buffer.extend(std::iter::once(not_equals_predicate));
+                        // The values `trail_lower_bound..input_lower_bound` were removed before
+                        // this trail entry, so the lower bound skipped over them.
+                        // The reason for the input predicate [x >= a] is therefore
+                        // [x >= t] & [x != t] & ... & [x != a - 1], with t the trail lower bound.
+                        //
+                        // Listing the removed values directly saves conflict analysis one
+                        // resolution step per value, compared to explaining [x >= a] by
+                        // [x >= a - 1] & [x != a - 1].
+                        reason_buffer.extend(std::iter::once(trail_entry.predicate));
+                        self.add_removed_values_to_reason(
+                            domain_id,
+                            trail_lower_bound,
+                            input_lower_bound - 1,
+                            trail_position,
+                            reason_buffer,
+                        );
                     }
                 }
                 (PredicateType::LowerBound, PredicateType::NotEqual) => {
@@ -1034,23 +1081,22 @@ impl State {
                     if trail_upper_bound < input_upper_bound {
                         reason_buffer.extend(std::iter::once(trail_entry.predicate));
                     } else {
-                        // I think it cannot be that the bounds are equal, since otherwise we
-                        // would have found the predicate explicitly on the trail.
+                        // The bounds cannot be equal, since then the input predicate would be
+                        // explicitly on the trail.
                         pumpkin_assert_simple!(trail_upper_bound > input_upper_bound);
 
-                        // The input upper bound is greater than the trail predicate, meaning
-                        // that holes in the domain also played a rule in lowering the upper
-                        // bound.
-
-                        // The reason of the input predicate [x <= a] is computed recursively as
-                        // the reason for [x <= a + 1] & [x != a + 1].
-
-                        let new_ub_predicate =
-                            predicate!(predicate.get_domain() <= input_upper_bound + 1);
-                        let not_equal_predicate =
-                            predicate!(predicate.get_domain() != input_upper_bound + 1);
-                        reason_buffer.extend(std::iter::once(new_ub_predicate));
-                        reason_buffer.extend(std::iter::once(not_equal_predicate));
+                        // The values `input_upper_bound + 1..=trail_upper_bound` were removed
+                        // before this trail entry, so the upper bound skipped over them.
+                        // The reason for the input predicate [x <= a] is therefore
+                        // [x <= t] & [x != a + 1] & ... & [x != t], with t the trail upper bound.
+                        reason_buffer.extend(std::iter::once(trail_entry.predicate));
+                        self.add_removed_values_to_reason(
+                            predicate.get_domain(),
+                            input_upper_bound + 1,
+                            trail_upper_bound,
+                            trail_position,
+                            reason_buffer,
+                        );
                     }
                 }
                 (PredicateType::UpperBound, PredicateType::NotEqual) => {
@@ -1095,46 +1141,71 @@ impl State {
                     // bound predicate. This means that creating the hole in the domain resulted
                     // in raising the lower bound.
 
-                    // I think this holds. The not_equals_constant cannot be greater, since that
-                    // would not impact the lower bound. It can also not be the same, since
-                    // creating a hole cannot result in the lower bound being raised to the
-                    // hole, there must be some other reason for that to happen, which we would
-                    // find earlier.
+                    let domain_id = predicate.get_domain();
+
+                    // Removing values raises the lower bound only if the first removed value is
+                    // the lower bound.
+                    // So the lower bound before this trail entry was `not_equal_constant`.
+                    pumpkin_assert_eq_simple!(
+                        self.assignments
+                            .get_lower_bound_at_trail_position(domain_id, trail_position - 1),
+                        not_equal_constant
+                    );
+                    // The input predicate became true at this trail entry, so the input lower
+                    // bound is above `not_equal_constant`.
                     pumpkin_assert_simple!(input_lower_bound > not_equal_constant);
 
-                    // The reason for the input predicate [x >= a] is computed recursively as
-                    // the reason for [x >= a - 1] & [x != a - 1].
-                    let new_lb_predicate =
-                        predicate!(predicate.get_domain() >= input_lower_bound - 1);
-                    let new_not_equals_predicate =
-                        predicate!(predicate.get_domain() != input_lower_bound - 1);
-
-                    reason_buffer.extend(std::iter::once(new_lb_predicate));
-                    reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                    // The lower bound skipped over the values
+                    // `not_equal_constant..input_lower_bound`, which were removed by this trail
+                    // entry or before it.
+                    // The reason for the input predicate [x >= a] is therefore
+                    // [x >= c] & [x != c] & ... & [x != a - 1], with c the not-equal constant.
+                    reason_buffer
+                        .extend(std::iter::once(predicate!(domain_id >= not_equal_constant)));
+                    self.add_removed_values_to_reason(
+                        domain_id,
+                        not_equal_constant,
+                        input_lower_bound - 1,
+                        trail_position,
+                        reason_buffer,
+                    );
                 }
                 (PredicateType::NotEqual, PredicateType::UpperBound) => {
                     let not_equal_constant = trail_entry.predicate.get_right_hand_side();
                     let input_upper_bound = predicate.get_right_hand_side();
                     // The trail predicate is not equals, but the input predicate is an upper
                     // bound predicate. This means that creating the hole in the domain resulted
-                    // in lower the upper bound.
+                    // in lowering the upper bound.
+                    let domain_id = predicate.get_domain();
+                    // The trail entry removed the values `not_equal_constant..=last_removed_value`.
+                    let last_removed_value = trail_entry.range_end.unwrap_or(not_equal_constant);
 
-                    // I think this holds. The not_equals_constant cannot be smaller, since that
-                    // would not impact the upper bound. It can also not be the same, since
-                    // creating a hole cannot result in the upper bound being lower to the
-                    // hole, there must be some other reason for that to happen, which we would
-                    // find earlier.
-                    pumpkin_assert_simple!(input_upper_bound < not_equal_constant);
+                    // Removing values lowers the upper bound only if the last removed value is
+                    // the upper bound.
+                    // So the upper bound before this trail entry was `last_removed_value`.
+                    pumpkin_assert_eq_simple!(
+                        self.assignments
+                            .get_upper_bound_at_trail_position(domain_id, trail_position - 1),
+                        last_removed_value
+                    );
+                    // The input predicate became true at this trail entry, so the input upper
+                    // bound is below `last_removed_value`.
+                    pumpkin_assert_simple!(input_upper_bound < last_removed_value);
 
-                    // The reason for the input predicate [x <= a] is computed recursively as
-                    // the reason for [x <= a + 1] & [x != a + 1].
-                    let new_ub_predicate =
-                        predicate!(predicate.get_domain() <= input_upper_bound + 1);
-                    let new_not_equals_predicate =
-                        predicate!(predicate.get_domain() != input_upper_bound + 1);
-
-                    reason_buffer.extend(std::iter::once(new_ub_predicate));
-                    reason_buffer.extend(std::iter::once(new_not_equals_predicate));
+                    // The upper bound skipped over the values
+                    // `input_upper_bound + 1..=last_removed_value`, which were removed by this
+                    // trail entry or before it.
+                    // The reason for the input predicate [x <= a] is therefore
+                    // [x <= e] & [x != a + 1] & ... & [x != e], with e the last removed value.
+                    reason_buffer
+                        .extend(std::iter::once(predicate!(domain_id <= last_removed_value)));
+                    self.add_removed_values_to_reason(
+                        domain_id,
+                        input_upper_bound + 1,
+                        last_removed_value,
+                        trail_position,
+                        reason_buffer,
+                    );
                 }
                 (PredicateType::NotEqual, PredicateType::Equal) => {
                     let equality_constant = predicate.get_right_hand_side();
@@ -1170,6 +1241,32 @@ impl State {
             None
         }
     }
+
+    /// Adds `[domain_id != value]` to `reason_buffer` for every value in `from..=to`.
+    ///
+    /// Each of these values should be removed from the domain at or before `trail_position`.
+    fn add_removed_values_to_reason(
+        &self,
+        domain_id: DomainId,
+        from: i32,
+        to: i32,
+        trail_position: usize,
+        reason_buffer: &mut impl Extend<Predicate>,
+    ) {
+        pumpkin_assert_moderate!(
+            (from..=to).all(
+                |value| !self.assignments.is_value_in_domain_at_trail_position(
+                    domain_id,
+                    value,
+                    trail_position
+                )
+            ),
+            "the values {from}..={to} of {domain_id} should be removed at or before trail \
+             position {trail_position}"
+        );
+
+        reason_buffer.extend((from..=to).map(|value| predicate!(domain_id != value)));
+    }
 }
 
 impl State {
@@ -1193,11 +1290,14 @@ mod tests {
     use crate::conjunction;
     use crate::containers::StorageKey;
     use crate::declare_inference_label;
+    use crate::engine::cp::reason::StoredReason;
     use crate::predicate;
     use crate::proof::InferenceCode;
+    use crate::propagation::PropagationContext;
     use crate::state::CurrentNogood;
     use crate::state::PropagatorId;
     use crate::state::State;
+    use crate::variables::TransformableVariable;
 
     declare_inference_label!(TestLabel);
 
@@ -1240,5 +1340,141 @@ mod tests {
         assert_eq!(state.lower_bound(x), 5);
         assert_eq!(state.statistics.sum_of_backjumps, 0);
         assert_eq!(state.statistics.num_backjumps, 0);
+    }
+
+    #[test]
+    fn values_removed_by_range_are_explained_by_its_reason() {
+        let mut state = State::default();
+        let y = state.new_interval_variable(0, 10, None);
+        let x = state.new_interval_variable(0, 10, None);
+
+        let constraint_tag = state.new_constraint_tag();
+        let slot = state.reason_store.new_slot();
+        let num_removed_values = state
+            .assignments
+            .remove_range_from_domain(
+                x,
+                0,
+                3,
+                Some(slot.reason_ref()),
+                &mut state.notification_engine,
+            )
+            .expect("non-empty domain");
+        assert_eq!(num_removed_values, 4);
+        let _ = slot.populate(
+            PropagatorId::create_from_index(0),
+            StoredReason::Eager(
+                conjunction!([y >= 5]),
+                InferenceCode::new(constraint_tag, TestLabel),
+            ),
+        );
+
+        // A value inside the range is explicitly on the trail, with the reason of the range.
+        assert!(state.is_on_trail(predicate!(x != 2)));
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x != 2),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
+        assert!(inference_code.is_some());
+        assert_eq!(reason_buffer, vec![predicate!(y >= 5)]);
+
+        // Removing the range raised the lower bound to 4.
+        // The reason for [x >= 4] is the previous lower bound [x >= 0] and the removed values.
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x >= 4),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
+        assert!(inference_code.is_none());
+        assert_eq!(
+            reason_buffer,
+            vec![
+                predicate!(x >= 0),
+                predicate!(x != 0),
+                predicate!(x != 1),
+                predicate!(x != 2),
+                predicate!(x != 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn upper_bound_lowered_by_range_is_explained_by_removed_values() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+
+        let constraint_tag = state.new_constraint_tag();
+        let slot = state.reason_store.new_slot();
+        let num_removed_values = state
+            .assignments
+            .remove_range_from_domain(
+                x,
+                7,
+                10,
+                Some(slot.reason_ref()),
+                &mut state.notification_engine,
+            )
+            .expect("non-empty domain");
+        assert_eq!(num_removed_values, 4);
+        let _ = slot.populate(
+            PropagatorId::create_from_index(0),
+            StoredReason::Eager(
+                conjunction!(),
+                InferenceCode::new(constraint_tag, TestLabel),
+            ),
+        );
+
+        // The range [7, 10] lowered the upper-bound to 6; an upper-bound within the range is
+        // explained by the upper-bound before the range was removed together with the removed
+        // values above it.
+        let mut reason_buffer = vec![];
+        let inference_code = state.get_propagation_reason(
+            predicate!(x <= 8),
+            &mut reason_buffer,
+            CurrentNogood::empty(),
+        );
+        assert!(inference_code.is_none());
+        assert_eq!(
+            reason_buffer,
+            vec![predicate!(x <= 10), predicate!(x != 9), predicate!(x != 10)]
+        );
+    }
+
+    #[test]
+    fn remove_range_of_view_removes_range_of_underlying_domain() {
+        let mut state = State::default();
+        let x = state.new_interval_variable(0, 10, None);
+        let constraint_tag = state.new_constraint_tag();
+        let inference_code = InferenceCode::new(constraint_tag, TestLabel);
+        let num_trail_entries = state.assignments.num_trail_entries();
+
+        let mut context = PropagationContext::new(
+            &mut state.trailed_values,
+            &mut state.assignments,
+            &mut state.reason_store,
+            &mut state.notification_engine,
+            PropagatorId::create_from_index(0),
+        );
+        // The values -9..=-3 of -2 * x correspond to the values 2..=4 of x.
+        let num_removed_values = context
+            .remove_range(&x.scaled(-2), -9, -3, (conjunction!(), &inference_code))
+            .expect("non-empty domain");
+        assert_eq!(num_removed_values, 3);
+        // A constant is not a view over a domain; removing values other than the constant has no
+        // effect.
+        let num_removed_values = context
+            .remove_range(&5, 6, 10, (conjunction!(), &inference_code))
+            .expect("non-empty domain");
+        assert_eq!(num_removed_values, 0);
+
+        assert_eq!(
+            state.assignments.get_domain_iterator(x).collect::<Vec<_>>(),
+            vec![0, 1, 5, 6, 7, 8, 9, 10]
+        );
+        // The range is removed using a single trail entry.
+        assert_eq!(state.assignments.num_trail_entries(), num_trail_entries + 1);
     }
 }

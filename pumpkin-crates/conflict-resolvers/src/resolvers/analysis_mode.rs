@@ -133,7 +133,11 @@ impl AnalysisMode {
         // We first calculate the value in the heap of the new_predicate, and retrieve the
         // predicate which is currently the next to be resolved upon (i.e., the maximum in the
         // heap).
-        let heap_value = get_heap_value(new_predicate, context);
+        let trail_position = context
+            .get_state()
+            .trail_position(new_predicate)
+            .expect("Predicate should be true during conflict analysis");
+        let heap_value = get_heap_value(new_predicate, trail_position, context);
         let max = working_nogood.peek_max_current_checkpoint();
 
         // Then we check whether `new_predicate` would *not* be the next predicate to be resolved
