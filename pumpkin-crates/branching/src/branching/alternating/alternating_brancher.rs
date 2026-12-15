@@ -16,6 +16,10 @@ use pumpkin_core::variables::DomainId;
 use super::BrancherToUse;
 use crate::DefaultBrancher;
 use crate::branching::alternating::strategies::AlternatingStrategy;
+use crate::branching::autonomous_search::ActivitySharing;
+#[cfg(doc)]
+use crate::branching::autonomous_search::AutonomousSearch;
+use crate::branching::autonomous_search::PhaseSaving;
 
 /// A [`Brancher`] which switches between its provided brancher and [`DefaultBrancher`] based on the
 /// provided [`AlternatingStrategy`].
@@ -38,8 +42,22 @@ pub struct AlternatingBrancher<OtherBrancher, Strategy> {
 impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
     AlternatingBrancher<OtherBrancher, Strategy>
 {
-    pub fn new(solver: &Solver, other_brancher: OtherBrancher, strategy: Strategy) -> Self {
-        Self::new_from_domains(solver.get_domains(), other_brancher, strategy)
+    /// Creates a new instance; see [`AutonomousSearch::new`] for `activity_sharing` and
+    /// `phase_saving`, which configure the [`DefaultBrancher`].
+    pub fn new(
+        solver: &Solver,
+        other_brancher: OtherBrancher,
+        strategy: Strategy,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
+    ) -> Self {
+        Self::new_from_domains(
+            solver.get_domains(),
+            other_brancher,
+            strategy,
+            activity_sharing,
+            phase_saving,
+        )
     }
 
     /// Creates a new instance whose [`DefaultBrancher`] never makes a decision over one of the
@@ -49,12 +67,16 @@ impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
         other_brancher: OtherBrancher,
         strategy: Strategy,
         forbidden_variables: HashSet<DomainId>,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
     ) -> Self {
         Self {
             other_brancher,
             default_brancher: DefaultBrancher::default_over_all_variables_except(
                 solver,
                 forbidden_variables,
+                activity_sharing,
+                phase_saving,
             ),
             strategy,
         }
@@ -65,10 +87,16 @@ impl<Strategy: AlternatingStrategy, OtherBrancher: Brancher>
         domains: impl IntoIterator<Item = DomainId>,
         other_brancher: OtherBrancher,
         strategy: Strategy,
+        activity_sharing: ActivitySharing,
+        phase_saving: PhaseSaving,
     ) -> Self {
         Self {
             other_brancher,
-            default_brancher: DefaultBrancher::new_from_domains(domains),
+            default_brancher: DefaultBrancher::new_from_domains(
+                domains,
+                activity_sharing,
+                phase_saving,
+            ),
             strategy,
         }
     }

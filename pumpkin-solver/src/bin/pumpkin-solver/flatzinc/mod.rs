@@ -15,6 +15,8 @@ use log::info;
 use pumpkin_branching::branching::alternating::AlternatingBrancher;
 use pumpkin_branching::branching::alternating::every_x_restarts::EveryXRestarts;
 use pumpkin_branching::branching::alternating::until_solution::UntilSolution;
+use pumpkin_branching::branching::autonomous_search::ActivitySharing;
+use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_branching::branching::dynamic_brancher::DynamicBrancher;
 use pumpkin_branching::branching::forbidden_variables_brancher::ForbiddenVariablesBrancher;
 use pumpkin_conflict_resolvers::resolvers::NoLearningResolver;
@@ -37,6 +39,7 @@ use pumpkin_solver::core::results::SatisfactionResult;
 use pumpkin_solver::core::results::SolutionReference;
 use pumpkin_solver::core::results::solution_iterator::IteratedSolution;
 use pumpkin_solver::core::termination::Combinator;
+use pumpkin_solver::core::termination::SolutionLimit;
 use pumpkin_solver::core::termination::TerminationCondition;
 use pumpkin_solver::core::termination::TimeBudget;
 use pumpkin_solver::core::variables::DomainId;
@@ -66,9 +69,24 @@ pub(crate) struct FlatZincOptions {
     /// If `true`, the solver will not strictly keep to the search annotations in the flatzinc.
     pub(crate) free_search: bool,
 
+    /// Whether the default search lets a predicate and its negation share their activity.
+    pub(crate) vsids_activity_sharing: ActivitySharing,
+
+    /// Determines when the default search uses the value to which a variable was last fixed as
+    /// the polarity of its decisions.
+    pub(crate) vsids_phase_saving: PhaseSaving,
+
     /// For satisfaction problems, print all solutions. For optimisation problems, this instructs
     /// the solver to print intermediate solutions.
     pub(crate) all_solutions: bool,
+
+    /// For optimisation problems, print intermediate solutions. Has no effect on satisfaction
+    /// problems.
+    pub(crate) intermediate_solutions: bool,
+
+    /// If set, the solver stops after reporting this many solutions. For optimisation problems,
+    /// this means that this many intermediate solutions are reported.
+    pub(crate) num_solutions: Option<u64>,
 
     /// Options used for the cumulative constraint (see [`cumulative`]).
     pub(crate) cumulative_options: CumulativeOptions,
@@ -102,6 +120,18 @@ impl ForbidVariablesInNogoods for NoLearningResolver {
     /// This resolver learns no nogoods; it only negates decisions, which are never over forbidden
     /// variables.
     fn forbid_variables_in_nogoods(&mut self, _: HashSet<DomainId>) {}
+}
+
+impl FlatZincOptions {
+    /// Returns `true` if all solutions of a satisfaction problem should be reported.
+    fn report_all_solutions(&self) -> bool {
+        self.all_solutions || self.num_solutions.is_some()
+    }
+
+    /// Returns `true` if intermediate solutions of an optimisation problem should be reported.
+    fn report_intermediate_solutions(&self) -> bool {
+        self.all_solutions || self.intermediate_solutions || self.num_solutions.is_some()
+    }
 }
 
 fn log_statistics(
@@ -160,8 +190,11 @@ pub(crate) fn solve<R: ConflictResolver + ForbidVariablesInNogoods>(
     let instance = File::open(instance)?;
 
     let mut termination = Combinator::new(
-        OsSignal::install(),
-        time_limit.map(TimeBudget::starting_now),
+        Combinator::new(
+            OsSignal::install(),
+            time_limit.map(TimeBudget::starting_now),
+        ),
+        options.num_solutions.map(SolutionLimit::new),
     );
 
     let instance = parse_and_compile(&mut solver, instance, options)?;
@@ -182,6 +215,8 @@ pub(crate) fn solve<R: ConflictResolver + ForbidVariablesInNogoods>(
                     instance.search.expect("Expected a search to be defined"),
                     UntilSolution::new(EveryXRestarts::new(1)),
                     forbidden_variables.clone(),
+                    options.vsids_activity_sharing,
+                    options.vsids_phase_saving,
                 ),
             )])
         } else {
@@ -193,6 +228,8 @@ pub(crate) fn solve<R: ConflictResolver + ForbidVariablesInNogoods>(
                     instance.search.expect("Expected a search to be defined"),
                     EveryXRestarts::new(1),
                     forbidden_variables.clone(),
+                    options.vsids_activity_sharing,
+                    options.vsids_phase_saving,
                 ),
             )])
         }
@@ -238,7 +275,7 @@ pub(crate) fn solve<R: ConflictResolver + ForbidVariablesInNogoods>(
             brancher,
             resolver,
             Some(objective),
-            options.all_solutions,
+            options.report_intermediate_solutions(),
             &outputs,
             solver,
             solution,
@@ -270,7 +307,7 @@ pub(crate) fn solve<R: ConflictResolver + ForbidVariablesInNogoods>(
         }
         OptimisationResult::Optimal(optimal_solution) => {
             let objective_value = optimal_solution.get_integer_value(objective) as i64;
-            if !options.all_solutions {
+            if !options.report_intermediate_solutions() {
                 log_statistics(
                     &solver,
                     &brancher,
@@ -339,7 +376,7 @@ fn satisfy(
     init_time: Duration,
     mut resolver: impl ConflictResolver,
 ) {
-    if options.all_solutions {
+    if options.report_all_solutions() {
         let mut solution_iterator =
             solver.get_solution_iterator(&mut brancher, &mut termination, &mut resolver);
         let mut has_found_solution = false;
@@ -351,7 +388,7 @@ fn satisfy(
                         brancher,
                         resolver,
                         None,
-                        options.all_solutions,
+                        true,
                         &outputs,
                         solver,
                         solution.as_reference(),
@@ -407,7 +444,7 @@ fn satisfy(
                 satisfiable.brancher(),
                 satisfiable.conflict_resolver(),
                 None,
-                options.all_solutions,
+                false,
                 &outputs,
                 satisfiable.solver(),
                 satisfiable.solution(),

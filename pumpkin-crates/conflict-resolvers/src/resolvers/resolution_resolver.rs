@@ -1,5 +1,6 @@
 use pumpkin_core::asserts::pumpkin_assert_advanced;
 use pumpkin_core::asserts::pumpkin_assert_eq_simple;
+use pumpkin_core::asserts::pumpkin_assert_moderate;
 use pumpkin_core::asserts::pumpkin_assert_simple;
 use pumpkin_core::conflict_resolving::ConflictAnalysisContext;
 use pumpkin_core::conflict_resolving::ConflictResolver;
@@ -232,11 +233,13 @@ impl ResolutionResolver {
         while self.mode.should_continue_resolving(
             &self.predicate_id_generator,
             &self.working_nogood,
+            context,
             &self.forbidden_variables,
         ) {
             if !self.mode.should_continue_resolving_for_mode(
                 &self.predicate_id_generator,
                 &self.working_nogood,
+                context,
             ) {
                 self.statistics
                     .forbidden_variable_statistics
@@ -286,6 +289,7 @@ impl ResolutionResolver {
                 &self.predicate_id_generator,
                 self.mode,
                 &mut self.statistics.cpip_statistics,
+                context,
             )
             .collect::<Vec<_>>();
 
@@ -390,7 +394,23 @@ impl ResolutionResolver {
         learned_nogood: &mut Vec<Predicate>,
         has_resolved_forbidden_predicates: bool,
     ) {
-        if self.working_nogood.iterative_minimisation() && !has_resolved_forbidden_predicates {
+        // When using bounds CPIP, the learned nogood should be semantically minimal for it to
+        // propagate a bound (see `AnalysisMode::should_continue_resolving`). However, iterative
+        // minimisation does not merge predicates if the merged predicate would be the next to be
+        // resolved upon, so we also apply semantic minimisation in that case.
+        //
+        // When using all-decision learning, iterative minimisation does not merge decisions over
+        // the same variable (e.g., `[x >= 5] /\ [x != 5]` into `[x >= 6]`), since the merged
+        // predicate is not a decision and would be resolved upon (see
+        // `AnalysisMode::can_replace`). Since this can happen for any variable in the nogood, we
+        // also apply semantic minimisation in that case.
+        if self.working_nogood.iterative_minimisation()
+            && !has_resolved_forbidden_predicates
+            && !matches!(
+                self.mode,
+                AnalysisMode::BoundsCPIP | AnalysisMode::AllDecision
+            )
+        {
             // If we have performed iterative minimisation, then we do not need to do semantic
             // minimisation.
 
@@ -401,8 +421,8 @@ impl ResolutionResolver {
                 split_equalities(learned_nogood);
             }
         } else {
-            // If iterative minimisation is not active, then we will first use semantic
-            // minimisation to remove duplicates and semantically redundant predicates.
+            // Otherwise, we will first use semantic minimisation to remove duplicates and
+            // semantically redundant predicates.
             self.semantic_minimiser
                 .set_mode(if !self.recursive_minimisation {
                     // If we do not use recursive minimisation then we merge `[x == v]` predicates
@@ -423,6 +443,25 @@ impl ResolutionResolver {
             // Then we merge `[x >= v]` and `[x <= v]` into `[x == v]`
             merge_equalities(learned_nogood);
         }
+
+        pumpkin_assert_moderate!(
+            !matches!(self.mode, AnalysisMode::BoundsCPIP)
+                || learned_nogood
+                    .iter()
+                    .find(|predicate| {
+                        context.get_checkpoint_for_predicate(**predicate)
+                            == Some(context.get_checkpoint())
+                    })
+                    .is_none_or(|asserting_predicate| {
+                        self.mode.stops_with(
+                            learned_nogood.iter().copied().filter(|predicate| {
+                                predicate.get_domain() == asserting_predicate.get_domain()
+                            }),
+                            context,
+                        )
+                    }),
+            "Expected the learned nogood {learned_nogood:?} to propagate a bound"
+        );
 
         pumpkin_assert_advanced!(
             learned_nogood
@@ -460,12 +499,11 @@ fn split_equalities(learned_nogood: &mut Vec<Predicate>) {
             // If it is, then we remove it from the learned nogood.
             let _ = learned_nogood.swap_remove(i);
 
-            let domain = predicate.get_domain();
             let rhs = predicate.get_right_hand_side();
 
             // And then add [x >= v] and [x <= v]
-            learned_nogood.push(predicate!(domain >= rhs));
-            learned_nogood.push(predicate!(domain <= rhs));
+            learned_nogood.push(predicate!(predicate.get_domain() >= rhs));
+            learned_nogood.push(predicate!(predicate.get_domain() <= rhs));
 
             expected_len += 1;
         } else {
@@ -498,17 +536,16 @@ fn merge_equalities(learned_nogood: &mut Vec<Predicate>) {
             // First, we preemptively remove the element from the nogood.
             let _ = learned_nogood.swap_remove(i);
 
-            let domain = predicate.get_domain();
             let rhs = predicate.get_right_hand_side();
 
             // We check whether we have already seen the upper-bound which would make this an
             // equality.
-            if upper_bounds.contains(&predicate!(domain <= rhs)) {
+            if upper_bounds.contains(&predicate!(predicate.get_domain() <= rhs)) {
                 // If we have, then we remove it from the upper-bounds.
-                let _ = upper_bounds.remove(&predicate!(domain <= rhs));
+                let _ = upper_bounds.remove(&predicate!(predicate.get_domain() <= rhs));
 
                 // And we add the equality to the learned nogood
-                learned_nogood.push(predicate!(domain == rhs));
+                learned_nogood.push(predicate!(predicate.get_domain() == rhs));
 
                 expected_len -= 1;
 
@@ -522,17 +559,16 @@ fn merge_equalities(learned_nogood: &mut Vec<Predicate>) {
             // First, we preemptively remove the element from the nogood.
             let _ = learned_nogood.swap_remove(i);
 
-            let domain = predicate.get_domain();
             let rhs = predicate.get_right_hand_side();
 
             // We check whether we have already seen the lower-bound which would make this an
             // equality.
-            if lower_bounds.contains(&predicate!(domain >= rhs)) {
+            if lower_bounds.contains(&predicate!(predicate.get_domain() >= rhs)) {
                 // If we have, then we remove it from the upper-bounds.
-                let _ = lower_bounds.remove(&predicate!(domain >= rhs));
+                let _ = lower_bounds.remove(&predicate!(predicate.get_domain() >= rhs));
 
                 // And we add the equality to the learned nogood
-                learned_nogood.push(predicate!(domain == rhs));
+                learned_nogood.push(predicate!(predicate.get_domain() == rhs));
 
                 expected_len -= 1;
 
@@ -555,4 +591,234 @@ fn merge_equalities(learned_nogood: &mut Vec<Predicate>) {
         .for_each(|predicate| learned_nogood.push(predicate));
 
     pumpkin_assert_eq_simple!(expected_len, learned_nogood.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_core::Solver;
+    use pumpkin_core::branching::Brancher;
+    use pumpkin_core::branching::BrancherEvent;
+    use pumpkin_core::branching::SelectionContext;
+    use pumpkin_core::predicate;
+    use pumpkin_core::predicates::PredicateType;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct DummyBrancher;
+
+    impl Brancher for DummyBrancher {
+        fn next_decision(&mut self, _: &mut SelectionContext) -> Option<Predicate> {
+            unreachable!()
+        }
+
+        fn subscribe_to_events(&self) -> Vec<BrancherEvent> {
+            vec![]
+        }
+    }
+
+    /// A nogood learned by CPIP analysis should not contain a bound `[x >= v]` together with the
+    /// hole `[x != v]`; the two should be merged into `[x >= v + 1]`. The nogood propagator relies
+    /// on this when it performs extended nogood propagation.
+    ///
+    /// Trail of the current checkpoint: `[z >= 1]`, `[x >= 9]`, `[x != 9]`, `[z >= 5]`.
+    /// 1. `[z >= 1]` and `[x >= 9]` are added.
+    /// 2. `[x != 9]` is added. Iterative minimisation does not merge it with `[x >= 9]`: the merged
+    ///    predicate `[x >= 10]` would be the next to be resolved upon and a predicate over another
+    ///    variable (`[z >= 1]`) is present.
+    /// 3. `[z >= 5]` is added and subsumes `[z >= 1]`.
+    /// 4. `[z >= 5]` is resolved upon. The remaining predicates of the current checkpoint are all
+    ///    over x, so the analysis stops.
+    #[test]
+    fn cpip_nogood_does_not_contain_a_bound_together_with_a_hole_at_that_bound() {
+        let mode = AnalysisMode::CPIP;
+
+        let mut solver = Solver::default();
+        let x = solver.new_bounded_integer(0, 20);
+        let z = solver.new_bounded_integer(0, 10);
+        let _ = solver.propagate_to_fixpoint();
+        let mut brancher = DummyBrancher;
+        #[allow(deprecated, reason = "test")]
+        let mut context = solver.conflict_analysis_context(&mut brancher);
+
+        context.new_checkpoint();
+        let _ = context.post(predicate!(z >= 1)).unwrap();
+        let _ = context.post(predicate!(x >= 9)).unwrap();
+        let _ = context.post(predicate!(x != 9)).unwrap();
+        let _ = context.post(predicate!(z >= 5)).unwrap();
+
+        let mut resolver = ResolutionResolver::new(mode, false, true);
+        for predicate in [
+            predicate!(z >= 1),
+            predicate!(x >= 9),
+            predicate!(x != 9),
+            predicate!(z >= 5),
+        ] {
+            resolver.working_nogood.add_predicate_to_conflict_nogood(
+                predicate,
+                mode,
+                &mut context,
+                &mut resolver.predicate_id_generator,
+            );
+        }
+
+        // The next predicate to resolve upon is `[z >= 5]`.
+        assert!(mode.should_continue_resolving(
+            &resolver.predicate_id_generator,
+            &resolver.working_nogood,
+            &context,
+            &resolver.forbidden_variables
+        ));
+        assert_eq!(
+            resolver
+                .working_nogood
+                .pop_max_predicate(&resolver.predicate_id_generator, mode),
+            predicate!(z >= 5)
+        );
+
+        // Only predicates over x are left from the current checkpoint, so CPIP analysis stops.
+        assert!(!mode.should_continue_resolving(
+            &resolver.predicate_id_generator,
+            &resolver.working_nogood,
+            &context,
+            &resolver.forbidden_variables
+        ));
+
+        let learned_nogood = resolver.extract_final_nogood(&mut context);
+
+        for bound in learned_nogood
+            .iter()
+            .filter(|predicate| matches!(predicate.get_predicate_type(), PredicateType::LowerBound))
+        {
+            let hole = predicate!(bound.get_domain() != bound.get_right_hand_side());
+            assert!(
+                !learned_nogood.contains(&hole),
+                "the learned nogood {learned_nogood:?} contains {bound} together with {hole}"
+            );
+        }
+        assert_eq!(
+            learned_nogood.into_iter().collect::<HashSet<_>>(),
+            HashSet::from_iter([predicate!(x >= 10)])
+        );
+    }
+
+    /// Same as [`cpip_nogood_does_not_contain_a_bound_together_with_a_hole_at_that_bound`], but
+    /// one of `[x >= 9]` and `[x != 9]` is from a previous checkpoint. The merged predicate
+    /// `[x >= 10]` is then from the current checkpoint, so iterative minimisation still does not
+    /// merge them when the second one is added.
+    #[test]
+    fn cpip_nogood_does_not_contain_a_bound_together_with_a_hole_from_a_previous_checkpoint() {
+        let mode = AnalysisMode::CPIP;
+
+        for bound_is_earlier in [true, false] {
+            let mut solver = Solver::default();
+            let x = solver.new_bounded_integer(0, 20);
+            let z = solver.new_bounded_integer(0, 10);
+            let _ = solver.propagate_to_fixpoint();
+            let mut brancher = DummyBrancher;
+            #[allow(deprecated, reason = "test")]
+            let mut context = solver.conflict_analysis_context(&mut brancher);
+
+            let (earlier, later) = if bound_is_earlier {
+                (predicate!(x >= 9), predicate!(x != 9))
+            } else {
+                (predicate!(x != 9), predicate!(x >= 9))
+            };
+
+            context.new_checkpoint();
+            let _ = context.post(earlier).unwrap();
+            context.new_checkpoint();
+            let _ = context.post(predicate!(z >= 1)).unwrap();
+            let _ = context.post(later).unwrap();
+            let _ = context.post(predicate!(z >= 5)).unwrap();
+
+            let mut resolver = ResolutionResolver::new(mode, false, true);
+            for predicate in [predicate!(z >= 1), earlier, later, predicate!(z >= 5)] {
+                resolver.working_nogood.add_predicate_to_conflict_nogood(
+                    predicate,
+                    mode,
+                    &mut context,
+                    &mut resolver.predicate_id_generator,
+                );
+            }
+
+            // `[z >= 5]` is resolved upon, after which only predicates over x are left from the
+            // current checkpoint, so CPIP analysis stops.
+            assert_eq!(
+                resolver
+                    .working_nogood
+                    .pop_max_predicate(&resolver.predicate_id_generator, mode),
+                predicate!(z >= 5)
+            );
+            assert!(!mode.should_continue_resolving(
+                &resolver.predicate_id_generator,
+                &resolver.working_nogood,
+                &context,
+                &resolver.forbidden_variables
+            ));
+
+            let learned_nogood = resolver.extract_final_nogood(&mut context);
+            assert_eq!(
+                learned_nogood,
+                vec![predicate!(x >= 10)],
+                "{earlier} is from a previous checkpoint and {later} from the current one"
+            );
+        }
+    }
+
+    /// A nogood learned by all-decision analysis should not contain a bound `[x >= v]` together
+    /// with the hole `[x != v]`, also when they are over a variable other than the one of the
+    /// asserting predicate.
+    ///
+    /// Trail: `[y >= 3]`, `[y != 3]`, `[x >= 9]`, `[x != 9]`, each a decision at its own
+    /// checkpoint. Iterative minimisation does not merge `[y >= 3] /\ [y != 3]` into `[y >= 4]`
+    /// (and similarly for x) during the analysis, since `[y >= 4]` is not a decision and would be
+    /// resolved upon.
+    #[test]
+    fn all_decision_nogood_does_not_contain_a_bound_together_with_a_hole_at_that_bound() {
+        let mode = AnalysisMode::AllDecision;
+
+        let mut solver = Solver::default();
+        let x = solver.new_bounded_integer(0, 20);
+        let y = solver.new_bounded_integer(0, 20);
+        let _ = solver.propagate_to_fixpoint();
+        let mut brancher = DummyBrancher;
+        #[allow(deprecated, reason = "test")]
+        let mut context = solver.conflict_analysis_context(&mut brancher);
+
+        let decisions = [
+            predicate!(y >= 3),
+            predicate!(y != 3),
+            predicate!(x >= 9),
+            predicate!(x != 9),
+        ];
+        for decision in decisions {
+            context.new_checkpoint();
+            let _ = context.post(decision).unwrap();
+        }
+
+        let mut resolver = ResolutionResolver::new(mode, false, true);
+        for predicate in decisions {
+            resolver.working_nogood.add_predicate_to_conflict_nogood(
+                predicate,
+                mode,
+                &mut context,
+                &mut resolver.predicate_id_generator,
+            );
+        }
+
+        // Only decisions are left, so all-decision analysis stops.
+        assert!(!mode.should_continue_resolving(
+            &resolver.predicate_id_generator,
+            &resolver.working_nogood,
+            &context,
+            &resolver.forbidden_variables
+        ));
+
+        let learned_nogood = resolver.extract_final_nogood(&mut context);
+        assert_eq!(
+            learned_nogood.into_iter().collect::<HashSet<_>>(),
+            HashSet::from_iter([predicate!(y >= 4), predicate!(x >= 10)])
+        );
+    }
 }
