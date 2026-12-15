@@ -182,13 +182,15 @@ fn parse_model(path: impl AsRef<Path>) -> anyhow::Result<Model> {
                 let mut terms = vec![];
 
                 for (weight, variable) in weights.zip(variables) {
-                    let weight = weight?;
                     let variable = variable?;
 
+                    // A term with weight 0 does not constrain its variable.
+                    let Ok(weight) = weight?.try_into() else {
+                        continue;
+                    };
+
                     terms.push(Term {
-                        weight: weight
-                            .try_into()
-                            .expect("flatzinc does not have 0-weight terms"),
+                        weight,
                         variable: variable.into(),
                     });
                 }
@@ -210,13 +212,15 @@ fn parse_model(path: impl AsRef<Path>) -> anyhow::Result<Model> {
                 let mut terms = vec![];
 
                 for (weight, variable) in weights.zip(variables) {
-                    let weight = weight?;
                     let variable = variable?;
 
+                    // A term with weight 0 does not constrain its variable.
+                    let Ok(weight) = weight?.try_into() else {
+                        continue;
+                    };
+
                     terms.push(Term {
-                        weight: weight
-                            .try_into()
-                            .expect("flatzinc does not have 0-weight terms"),
+                        weight,
                         variable: variable.into(),
                     });
                 }
