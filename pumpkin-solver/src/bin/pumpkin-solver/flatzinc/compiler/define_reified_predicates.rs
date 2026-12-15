@@ -102,6 +102,9 @@ mod tests {
     use flatzinc::SolveItem;
     use pumpkin_solver::Solver;
 
+    use super::super::merge_equivalences;
+    use super::super::prepare_variables;
+    use super::super::reserve_constraint_tags;
     use super::*;
     use crate::flatzinc::ast::FlatZincAst;
     use crate::flatzinc::ast::SingleVarDecl;
@@ -153,16 +156,14 @@ mod tests {
             annotations: vec![],
         });
 
-        let ast = ast_builder.build().expect("valid ast");
+        let mut ast = ast_builder.build().expect("valid ast");
         let mut solver = Solver::default();
         let mut context = CompilationContext::new(&mut solver);
         let options = FlatZincOptions::default();
 
-        super::super::reserve_constraint_tags::run(&ast, &mut context)
-            .expect("step should not fail");
-        super::super::prepare_variables::run(&ast, &mut context).expect("step should not fail");
-        super::super::merge_equivalences::run(&ast, &mut context, &options)
-            .expect("step should not fail");
+        reserve_constraint_tags::run(&mut ast, &mut context).expect("step should not fail");
+        prepare_variables::run(&ast, &mut context).expect("step should not fail");
+        merge_equivalences::run(&ast, &mut context, &options).expect("step should not fail");
         run(&mut context, &options).expect("step should not fail");
 
         let defined = context
