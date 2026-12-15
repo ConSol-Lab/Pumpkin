@@ -1,3 +1,6 @@
+//! Defines [`LinearSatUnsat`], the optimisation procedure that repeatedly searches for a solution
+//! with a strictly better objective value than the best one found so far.
+
 use std::ops::ControlFlow;
 
 use super::OptimisationProcedure;
@@ -65,37 +68,27 @@ impl<Var, Callback> LinearSatUnsat<Var, Callback> {
 
             let best_objective_value = best_solution.get_integer_value(objective.clone());
 
-            let conclusion = {
-                let solve_result = solver.satisfy_under_assumptions(
-                    brancher,
-                    termination,
-                    resolver,
-                    &[predicate![objective < best_objective_value]],
-                );
-
-                match solve_result {
-                    SatisfactionResultUnderAssumptions::Satisfiable(satisfiable) => {
-                        best_solution = satisfiable.solution().into();
-                        None
-                    }
-                    SatisfactionResultUnderAssumptions::UnsatisfiableUnderAssumptions(_) => {
-                        Some(OptimisationResult::Optimal(best_solution.clone()))
-                    }
-                    SatisfactionResultUnderAssumptions::Unsatisfiable(_) => unreachable!(
-                        "If the problem is unsatisfiable here, it would have been unsatisifable in the initial solve."
-                    ),
-                    SatisfactionResultUnderAssumptions::Unknown(_) => {
-                        Some(OptimisationResult::Satisfiable(best_solution.clone()))
-                    }
+            match solver.satisfy_under_assumptions(
+                brancher,
+                termination,
+                resolver,
+                &[predicate![objective < best_objective_value]],
+            ) {
+                SatisfactionResultUnderAssumptions::Satisfiable(satisfiable) => {
+                    // The previous best solution is dropped before the new one is copied, so that
+                    // only one copy is alive at a time.
+                    drop(best_solution);
+                    best_solution = satisfiable.solution().into();
                 }
-            };
-
-            match conclusion {
-                Some(OptimisationResult::Optimal(solution)) => {
-                    return OptimisationResult::Optimal(solution);
+                SatisfactionResultUnderAssumptions::UnsatisfiableUnderAssumptions(_) => {
+                    return OptimisationResult::Optimal(best_solution);
                 }
-                Some(result) => return result,
-                None => {}
+                SatisfactionResultUnderAssumptions::Unsatisfiable(_) => unreachable!(
+                    "If the problem is unsatisfiable here, it would have been unsatisfiable in the initial solve."
+                ),
+                SatisfactionResultUnderAssumptions::Unknown(_) => {
+                    return OptimisationResult::Satisfiable(best_solution);
+                }
             }
         }
     }

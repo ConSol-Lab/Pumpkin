@@ -14,6 +14,8 @@ use std::time::Instant;
 use pumpkin_branching::branching::alternating::AlternatingBrancher;
 use pumpkin_branching::branching::alternating::every_x_restarts::EveryXRestarts;
 use pumpkin_branching::branching::alternating::until_solution::UntilSolution;
+use pumpkin_branching::branching::autonomous_search::ActivitySharing;
+use pumpkin_branching::branching::autonomous_search::PhaseSaving;
 use pumpkin_branching::branching::dynamic_brancher::DynamicBrancher;
 use pumpkin_core::conflict_resolving::ConflictResolver;
 use pumpkin_core::statistics::log_statistic;
@@ -61,6 +63,13 @@ pub(crate) const MAX_INTEGER_VALUE: i32 = 500_000_000;
 pub(crate) struct FlatZincOptions {
     /// If `true`, the solver will not strictly keep to the search annotations in the flatzinc.
     pub(crate) free_search: bool,
+
+    /// Whether the default search lets a predicate and its negation share their activity.
+    pub(crate) vsids_activity_sharing: ActivitySharing,
+
+    /// Determines when the default search uses the value to which a variable was last fixed as
+    /// the polarity of its decisions.
+    pub(crate) vsids_phase_saving: PhaseSaving,
 
     /// For satisfaction problems, print all solutions. For optimisation problems, this instructs
     /// the solver to print intermediate solutions.
@@ -176,6 +185,8 @@ pub(crate) fn solve<R: ConflictResolver>(
                 &solver,
                 instance.search.expect("Expected a search to be defined"),
                 UntilSolution::new(EveryXRestarts::new(1)),
+                options.vsids_activity_sharing,
+                options.vsids_phase_saving,
             ))])
         } else {
             // If there is no objective, then we alternate between the provided strategy and the
@@ -184,6 +195,8 @@ pub(crate) fn solve<R: ConflictResolver>(
                 &solver,
                 instance.search.expect("Expected a search to be defined"),
                 EveryXRestarts::new(1),
+                options.vsids_activity_sharing,
+                options.vsids_phase_saving,
             ))])
         }
     } else {
