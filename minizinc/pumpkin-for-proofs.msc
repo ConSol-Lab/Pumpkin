@@ -28,6 +28,12 @@
       "scaffold"
     ],
     [
+      "--eliminate-defined-variables",
+      "Never branch on the variables annotated with `is_defined_var` in a FlatZinc model, and resolve them away from every learned nogood.",
+      "bool",
+      "false"
+    ],
+    [
       "--optimisation-strategy",
       "Determines what type of optimisation strategy is used by the solver. [default: linear-sat-unsat] [possible values: linear-sat-unsat, linear-unsat-sat]",
       "opt:linear-sat-unsat:linear-unsat-sat",
