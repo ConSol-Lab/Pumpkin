@@ -550,6 +550,12 @@ impl<Var: IntegerVariable + 'static + Debug, const SYNCHRONISE: bool> Propagator
         }
     }
 
+    fn reinitialise(&mut self, _context: Domains) {
+        // Updates may have been discarded or may not have been processed since the last call to
+        // `propagate`; we thus recalculate the time-table (and the stored bounds) from scratch
+        self.is_time_table_outdated = true;
+    }
+
     fn priority(&self) -> Priority {
         Priority::VeryLow
     }
