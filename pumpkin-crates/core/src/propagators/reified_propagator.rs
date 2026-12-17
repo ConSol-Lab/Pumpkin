@@ -89,6 +89,7 @@ where
             reification_literal_id,
             name,
             reason_buffer: vec![],
+            reinitialise_on_propagation: true,
         };
 
         PropagatorSpec {
@@ -118,6 +119,15 @@ pub struct ReifiedPropagator<WrappedPropagator> {
 
     /// Holds the lazy explanations.
     reason_buffer: Vec<Predicate>,
+
+    /// Whether the wrapped propagator should be reinitialised before it is next propagated; set
+    /// when the reification literal is assigned.
+    ///
+    /// The wrapped propagator is notified of events while the reification literal is not true,
+    /// but only propagates once it becomes true, possibly at a later checkpoint. Backtracking
+    /// can then undo those propagations while keeping the events, leaving incremental state
+    /// which has already been consumed. See [`Propagator::reinitialise`].
+    reinitialise_on_propagation: bool,
 }
 
 impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<WrappedPropagator> {
@@ -132,6 +142,7 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
             self.filter_enqueue_decision(context, decision)
         } else {
             pumpkin_assert_simple!(local_id == self.reification_literal_id);
+            self.reinitialise_on_propagation = true;
             EnqueueDecision::Enqueue
         }
     }
@@ -157,6 +168,11 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
 
         if context.evaluate_literal(self.reification_literal) == Some(true) {
             context.with_reification(self.reification_literal);
+
+            if self.reinitialise_on_propagation {
+                self.reinitialise_on_propagation = false;
+                self.propagator.reinitialise(context.domains());
+            }
 
             let result = self.propagator.propagate(context);
 

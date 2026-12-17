@@ -238,6 +238,14 @@ where
         self.has_backtracked = true;
     }
 
+    fn reinitialise(&mut self, _context: Domains) {
+        // The next propagation is from scratch, which removes all current holes from both domains
+        self.a_removed_values.clear();
+        self.b_removed_values.clear();
+        self.has_backtracked = false;
+        self.first_propagation_loop = true;
+    }
+
     fn priority(&self) -> Priority {
         Priority::High
     }
@@ -454,6 +462,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_core::options::ReifiedPropagatorArgs;
+    use pumpkin_core::predicate;
     use pumpkin_core::state::State;
 
     use crate::StateExt;
@@ -537,6 +547,47 @@ mod tests {
         assert!(!solver.contains(b, 5));
         assert!(!solver.contains(b, 6));
         assert!(!solver.contains(a, 4));
+    }
+
+    #[test]
+    fn reified_removal_is_propagated_again_after_reification_literal_is_reassigned() {
+        let mut state = State::default();
+        let a = state.new_interval_variable(1, 5, None);
+        let b = state.new_interval_variable(1, 5, None);
+        let reification_literal = state.new_literal(None);
+        let constraint_tag = state.new_constraint_tag();
+
+        let _ = state.add_propagator(ReifiedPropagatorArgs {
+            propagator: BinaryEqualsPropagatorArgs {
+                a,
+                b,
+                constraint_tag,
+            },
+            reification_literal,
+        });
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        // The removal happens while the reification literal is unassigned, so the propagation
+        // onto `a` is deferred until the literal is set at a later checkpoint.
+        state.new_checkpoint();
+        let _ = state.post(predicate![b != 3]).expect("non-empty domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+
+        state.new_checkpoint();
+        let _ = state
+            .post(reification_literal.get_true_predicate())
+            .expect("non-empty domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+        assert!(!state.contains(a, 3));
+
+        // Backtracking undoes [a != 3] but keeps [b != 3]; setting the literal again at the
+        // checkpoint of the removal should propagate [a != 3] again.
+        let _ = state.restore_to(1);
+        let _ = state
+            .post(reification_literal.get_true_predicate())
+            .expect("non-empty domain");
+        state.propagate_to_fixed_point().expect("no conflict");
+        assert!(!state.contains(a, 3));
     }
 
     #[test]

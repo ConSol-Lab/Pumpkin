@@ -173,6 +173,19 @@ pub trait Propagator: Downcast + DynClone {
     /// By default this function does nothing.
     fn synchronise(&mut self, _context: NotificationContext<'_>) {}
 
+    /// Called when the incremental state of the propagator may no longer be consistent with the
+    /// current domains. After this call, the next call to [`Propagator::propagate`] should
+    /// propagate correctly given the current domains, without relying on earlier notifications.
+    ///
+    /// This happens when the propagator is reified: events are still received through
+    /// [`Propagator::notify`] while the reification literal is not true, but propagation is
+    /// deferred until it becomes true, possibly at a later checkpoint. Backtracking can then undo
+    /// those propagations without undoing the events that triggered them. Propagators that
+    /// consume non-trailed incremental state in [`Propagator::propagate`] should reset it here.
+    ///
+    /// By default this function does nothing.
+    fn reinitialise(&mut self, _context: Domains) {}
+
     /// Returns the [`Priority`] of the propagator, used for determining the order in which
     /// propagators are called.
     ///
