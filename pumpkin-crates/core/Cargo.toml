@@ -20,7 +20,7 @@ rand = { version = "0.10.1", features = [ "alloc" ] }
 downcast-rs = "2.0.2"
 drcp-format = { version = "0.3.1", path = "../../drcp-format" }
 convert_case = "0.12.0"
-itertools = "0.15.0"
+itertools = "0.16.0"
 bitfield-struct = "0.13.0"
 num = "0.4.3"
 enum-map = "3.1.0"
