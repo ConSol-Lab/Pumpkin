@@ -62,6 +62,7 @@ pub enum BrancherToUse {
     Other,
 }
 
+pub mod every_decision;
 pub mod every_x_restarts;
 pub mod every_x_solutions;
 pub mod other_only;

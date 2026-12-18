@@ -1,6 +1,7 @@
 //! Defines [`AutonomousSearch`], a [`Brancher`] that selects predicates with VSIDS and their truth
 //! values with solution-based phase saving.
 
+use itertools::Itertools;
 use pumpkin_core::Solver;
 use pumpkin_core::branching::Brancher;
 use pumpkin_core::branching::BrancherEvent;
@@ -481,6 +482,8 @@ impl<BackupBrancher: Brancher> Brancher for AutonomousSearch<BackupBrancher> {
                 .then_some(BrancherEvent::UnassignInteger),
         )
         .chain(self.backup_brancher.subscribe_to_events())
+        // The backup brancher could subscribe to the same events
+        .unique()
         .collect()
     }
 }
@@ -495,7 +498,25 @@ mod tests {
     use super::ActivitySharing;
     use super::AutonomousSearch;
     use super::PhaseSaving;
+    use crate::DefaultBrancher;
     use crate::testing::TestRandom;
+
+    #[test]
+    fn subscribed_events_are_unique() {
+        let state = State::default();
+        let brancher = DefaultBrancher::new_from_domains(
+            state.get_domain_ids(),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
+        );
+
+        let events = brancher.subscribe_to_events();
+        let unique_events = events
+            .iter()
+            .copied()
+            .collect::<pumpkin_core::containers::HashSet<_>>();
+        assert_eq!(events.len(), unique_events.len());
+    }
 
     #[test]
     fn shared_activity_bumps_negation_and_decides_upper_bound() {

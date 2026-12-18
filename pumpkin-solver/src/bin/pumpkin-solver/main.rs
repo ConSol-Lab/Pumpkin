@@ -457,7 +457,7 @@ struct Args {
     #[arg(
         help_heading = "Restarts",
         long = "restart-min-initial-conflicts",
-        default_value_t = 10000,
+        default_value_t = 1000,
         verbatim_doc_comment,
         value_name = "u64"
     )]
