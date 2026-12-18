@@ -17,6 +17,7 @@ pumpkin-core = { version = "0.5.0", path = "../pumpkin-crates/core/", features =
 pumpkin-constraints = { version = "0.5.0", path = "../pumpkin-crates/constraints/"}
 pumpkin-propagators = { version = "0.5.0", path = "../pumpkin-crates/propagators/", features=["clap"]}
 pumpkin-conflict-resolvers = { version = "0.5.0", path = "../pumpkin-crates/conflict-resolvers/"}
+pumpkin-optimisation = { version = "0.5.0", path = "../pumpkin-crates/optimisation/", features = ["clap"] }
 pumpkin-branching = { version = "0.5.0", path = "../pumpkin-crates/branching/", features = ["clap"]}
 pumpkin-checking = { version = "0.5.0", path = "../pumpkin-crates/checking/"}
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
