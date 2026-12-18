@@ -8,6 +8,8 @@
     "-t",
     "-r",
     "-a",
+    "-i",
+    "-n",
     "-v",
     "-s",
     "-f"
@@ -30,6 +32,18 @@
       "Determines what type of optimisation strategy is used by the solver. [default: linear-sat-unsat] [possible values: linear-sat-unsat, linear-unsat-sat]",
       "opt:linear-sat-unsat:linear-unsat-sat",
       "linear-sat-unsat"
+    ],
+    [
+      "--no-vsids-shared-activity",
+      "Disables sharing the activity of a predicate and its negation in the default search (VSIDS).",
+      "bool",
+      "false"
+    ],
+    [
+      "--vsids-phase-saving",
+      "Determines when the default search (VSIDS) applies phase-saving. [default: before-first-solution] [possible values: solution-guided, always, before-first-solution]",
+      "opt:solution-guided:always:before-first-solution",
+      "before-first-solution"
     ],
     [
       "--conflict-resolver",
