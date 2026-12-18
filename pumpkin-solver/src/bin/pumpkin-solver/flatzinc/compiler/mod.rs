@@ -17,6 +17,7 @@ use pumpkin_solver::Solver;
 use super::FlatZincError;
 use super::FlatZincOptions;
 use super::ast::FlatZincAst;
+use super::ast::Search;
 use super::instance::FlatZincInstance;
 
 pub(crate) fn compile(
@@ -37,10 +38,12 @@ pub(crate) fn compile(
     post_constraints::run(&ast, &mut context, &options)?;
     let objective_function = create_objective::run(&ast, &mut context)?;
     let search = create_search_strategy::run(&ast, &mut context, objective_function, &options)?;
+    let search_is_unspecified = matches!(ast.search, Search::Unspecified);
 
     Ok(FlatZincInstance {
         outputs: context.outputs,
         objective_function,
         search: Some(search),
+        search_is_unspecified,
     })
 }

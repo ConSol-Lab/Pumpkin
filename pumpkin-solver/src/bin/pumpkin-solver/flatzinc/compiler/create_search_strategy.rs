@@ -115,8 +115,10 @@ fn create_from_search_strategy(
             ),
         Search::Unspecified => {
                 // We add the default search and then instantly return it.
-                return Ok(DynamicBrancher::new(vec![Box::new(DefaultBrancher::default_over_all_variables(
+                return Ok(DynamicBrancher::new(vec![Box::new(DefaultBrancher::with_options(
                     context.solver,
+                    options.vsids_activity_sharing,
+                    options.vsids_phase_saving,
                 ))]));
             }
         Search::WarmStartInt { variables, values } => {

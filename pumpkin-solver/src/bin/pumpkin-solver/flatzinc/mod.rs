@@ -176,8 +176,9 @@ pub(crate) fn solve<R: ConflictResolver>(
 
     let init_time = init_start_time.elapsed();
 
-    let mut brancher = if options.free_search {
-        // The free search flag is active
+    let mut brancher = if options.free_search && !instance.search_is_unspecified {
+        // The free search flag is active and a search was specified; if no search was specified,
+        // then the search is already the default search, so there is nothing to alternate with
         if instance.objective_function.is_some() {
             // If there is an objective, then we use the provided search until the first solution,
             // and then we switch to default search

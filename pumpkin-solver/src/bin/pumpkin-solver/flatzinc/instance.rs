@@ -30,6 +30,9 @@ pub(crate) struct FlatZincInstance {
     pub(super) outputs: Vec<Output>,
     pub(super) objective_function: Option<FlatzincObjective>,
     pub(super) search: Option<DynamicBrancher>,
+    /// Whether the model did not specify a search annotation, in which case
+    /// [`FlatZincInstance::search`] is the default search.
+    pub(super) search_is_unspecified: bool,
 }
 
 impl FlatZincInstance {
