@@ -492,7 +492,7 @@ impl NotificationEngine {
             {
                 let propagator_id = propagator_var.propagator;
                 let local_id = propagator_var.variable;
-                Self::notify_propagator(
+                Self::notify_propagator_variable_update(
                     propagator_id,
                     local_id,
                     event,
@@ -590,19 +590,17 @@ impl NotificationEngine {
                 for &watcher in watch_list {
                     match watcher {
                         PredicateWatcher::Propagator(propagator_id) => {
-                            let mut context = NotificationContext::new(trailed_values, assignments);
-
-                            let propagator = &mut propagators[propagator_id];
-                            let enqueue_decision = propagator
-                                .notify_predicate_id_satisfied(context.reborrow(), predicate_id);
-
-                            if enqueue_decision == EnqueueDecision::Enqueue {
-                                propagator_queue
-                                    .enqueue_propagator(propagator_id, propagator.priority());
-                            }
+                            Self::notify_propagator_predicate_update(
+                                propagators,
+                                propagator_queue,
+                                trailed_values,
+                                assignments,
+                                predicate_id,
+                                propagator_id,
+                            );
                         }
                         PredicateWatcher::Variable(propagator_var, event) => {
-                            Self::notify_propagator(
+                            Self::notify_propagator_variable_update(
                                 propagator_var.propagator,
                                 propagator_var.variable,
                                 event,
@@ -629,8 +627,7 @@ impl NotificationEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "Should be refactored")]
-    fn notify_propagator(
+    fn notify_propagator_variable_update(
         propagator_id: PropagatorId,
         local_id: LocalId,
         event: DomainEvent,
@@ -646,6 +643,25 @@ impl NotificationEngine {
         if enqueue_decision == EnqueueDecision::Enqueue {
             propagator_queue
                 .enqueue_propagator(propagator_id, propagators[propagator_id].priority());
+        }
+    }
+
+    fn notify_propagator_predicate_update(
+        propagators: &mut PropagatorStore,
+        propagator_queue: &mut PropagatorQueue,
+        trailed_values: &mut TrailedValues,
+        assignments: &Assignments,
+        predicate_id: PredicateId,
+        propagator_id: PropagatorId,
+    ) {
+        let mut context = NotificationContext::new(trailed_values, assignments);
+
+        let propagator = &mut propagators[propagator_id];
+        let enqueue_decision =
+            propagator.notify_predicate_id_satisfied(context.reborrow(), predicate_id);
+
+        if enqueue_decision == EnqueueDecision::Enqueue {
+            propagator_queue.enqueue_propagator(propagator_id, propagator.priority());
         }
     }
 
@@ -696,7 +712,7 @@ impl NotificationEngine {
             {
                 let propagator_id = propagator_var.propagator;
                 let local_id = propagator_var.variable;
-                Self::notify_propagator(
+                Self::notify_propagator_variable_update(
                     propagator_id,
                     local_id,
                     event,
