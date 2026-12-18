@@ -29,6 +29,7 @@ use crate::propagation::ReadDomains;
 use crate::pumpkin_assert_simple;
 use crate::variables::DomainId;
 use crate::variables::IntegerVariable;
+use crate::variables::RangeOfUnderlyingDomain;
 
 /// Provided to the propagator when it is notified of a domain event.
 ///
@@ -275,6 +276,144 @@ impl PropagationContext<'_> {
             }
             Err(EmptyDomain) => {
                 let _ = slot.populate(
+                    self.propagator_id,
+                    build_reason(reason, self.reification_literal),
+                );
+                let (trigger_predicate, trigger_reason) =
+                    self.assignments.remove_last_trail_element();
+
+                Err(EmptyDomainConflict {
+                    trigger_predicate,
+                    trigger_reason: Some(trigger_reason),
+                })
+            }
+        }
+    }
+
+    /// Returns whether any of the values `start..=end` (both inclusive) is in the domain of `var`.
+    ///
+    /// This can be used to avoid creating a reason for [`PropagationContext::remove_range`] when
+    /// all of the values have already been removed.
+    pub fn contains_any_in_range<Var: IntegerVariable>(
+        &self,
+        var: &Var,
+        start: i32,
+        end: i32,
+    ) -> bool {
+        match var.range_of_underlying_domain(start, end) {
+            RangeOfUnderlyingDomain::Domain {
+                domain_id,
+                start,
+                end,
+            } => self
+                .assignments
+                .contains_any_in_range(domain_id, start, end),
+            RangeOfUnderlyingDomain::Constant(_) => true,
+            RangeOfUnderlyingDomain::Empty => false,
+        }
+    }
+
+    /// Removes the values `start..=end` (both inclusive) from the domain of `var` with the provided
+    /// `reason`.
+    ///
+    /// This has the same effect as calling [`PropagationContext::post`] with `[var != v]` and the
+    /// same `reason` for every value `v` in the range.
+    /// It is cheaper, since it removes each run of consecutive values with one trail entry.
+    ///
+    /// - The `reason` should explain the removal of *every* value in the range.
+    /// - Values which are not in the domain are skipped.
+    /// - For a view, the range is mapped to a range of the underlying domain (see
+    ///   [`IntegerVariable::range_of_underlying_domain`]).
+    /// - If the domain becomes empty, then the removal of its last value triggers the conflict.
+    ///
+    /// Returns the number of removed values.
+    ///
+    /// # Examples
+    /// Removing a range which contains a hole removes the runs of values around the hole:
+    /// ```text
+    /// x in {0, 1, 2, 3, 7, 8, 9, 10}           (i.e., [0, 10] with the hole [4, 6])
+    /// remove_range(&x, 2, 8, reason)
+    /// x in {0, 1, 9, 10}                       (trail entries: [2, 3] and [7, 8])
+    /// ```
+    ///
+    /// Removing a range which starts below the lower-bound moves the lower-bound:
+    /// ```text
+    /// x in [0, 10]
+    /// remove_range(&x, -5, 3, reason)
+    /// x in [4, 10]                             (trail entry: [0, 3])
+    /// ```
+    ///
+    /// Removing a range of an affine view removes the corresponding range of its underlying domain.
+    /// The values 5, 7, and 9 of the view `y = 2x + 1` in `[4, 9]` correspond to the values
+    /// `[2, 4]` of `x`:
+    /// ```text
+    /// x in [0, 10], y = 2x + 1
+    /// remove_range(&y, 4, 9, reason)
+    /// x in {0, 1, 5, 6, 7, 8, 9, 10}           (trail entry: [2, 4] of x)
+    /// ```
+    ///
+    /// Removing a range which contains all values in the domain:
+    /// ```text
+    /// x in [3, 5]
+    /// remove_range(&x, 0, 10, reason)          (returns an `EmptyDomainConflict` triggered by
+    ///                                           [x != 5]; the values [3, 4] are removed with the
+    ///                                           provided reason)
+    /// ```
+    pub fn remove_range<Var: IntegerVariable>(
+        &mut self,
+        var: &Var,
+        start: i32,
+        end: i32,
+        reason: impl Into<Reason>,
+    ) -> Result<usize, EmptyDomainConflict> {
+        // The trail entries refer to the reason slot, so the slot is reserved before the removal.
+        // The reason itself is only stored if a value is removed.
+        let reason_slot = self.reason_store.new_slot();
+
+        let modification_result = match var.range_of_underlying_domain(start, end) {
+            // The values of the underlying domain are removed as runs of consecutive values,
+            // skipping the values which are not in the domain.
+            RangeOfUnderlyingDomain::Domain {
+                domain_id,
+                start,
+                end,
+            } => self.assignments.remove_range_from_domain(
+                domain_id,
+                start,
+                end,
+                Some(reason_slot.reason_ref()),
+                self.notification_engine,
+            ),
+            // Removing the value of a constant empties its domain, since the disequality predicate
+            // is trivially false.
+            RangeOfUnderlyingDomain::Constant(value) => self
+                .assignments
+                .post_predicate(
+                    var.disequality_predicate(value),
+                    Some(reason_slot.reason_ref()),
+                    self.notification_engine,
+                )
+                .map(usize::from),
+            RangeOfUnderlyingDomain::Empty => Ok(0),
+        };
+
+        match modification_result {
+            // No value was in the domain, so no trail entry refers to the reason slot.
+            Ok(0) => Ok(0),
+            Ok(num_removed_values) => {
+                let _ = reason_slot.populate(
+                    self.propagator_id,
+                    build_reason(reason, self.reification_literal),
+                );
+                Ok(num_removed_values)
+            }
+            // The domain became empty.
+            // The values removed before the last value stay on the trail, since the reason
+            // explains their removal.
+            // As in `PropagationContext::post`, the removal of the last value is undone and
+            // reported as the trigger of the conflict.
+            Err(EmptyDomain) => {
+                let _ = reason_slot.populate(
                     self.propagator_id,
                     build_reason(reason, self.reification_literal),
                 );

@@ -179,15 +179,19 @@ impl DebugHelper {
                 &mut reason,
             );
 
-            result &= Self::debug_propagator_reason(
-                trail_entry.predicate,
-                &reason,
-                trailed_values,
-                assignments,
-                &propagators[propagator_id],
-                propagator_id,
-                notification_engine,
-            );
+            // A trail entry which removes a range of values propagates a disequality predicate
+            // for every removed value.
+            for propagated in trail_entry.propagated_predicates() {
+                result &= Self::debug_propagator_reason(
+                    propagated,
+                    &reason,
+                    trailed_values,
+                    assignments,
+                    &propagators[propagator_id],
+                    propagator_id,
+                    notification_engine,
+                );
+            }
         }
         result
     }

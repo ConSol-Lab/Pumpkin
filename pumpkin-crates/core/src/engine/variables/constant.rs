@@ -3,6 +3,7 @@ use pumpkin_checking::CheckerVariable;
 use pumpkin_checking::IntExt;
 
 use crate::engine::Assignments;
+use crate::engine::variables::RangeOfUnderlyingDomain;
 use crate::predicates::Predicate;
 use crate::predicates::PredicateConstructor;
 use crate::propagation::DomainEvent;
@@ -82,6 +83,14 @@ impl IntegerVariable for i32 {
 
     fn get_holes(&self, _assignments: &Assignments) -> impl Iterator<Item = i32> {
         std::iter::empty()
+    }
+
+    fn range_of_underlying_domain(&self, start: i32, end: i32) -> RangeOfUnderlyingDomain {
+        if (start..=end).contains(self) {
+            RangeOfUnderlyingDomain::Constant(*self)
+        } else {
+            RangeOfUnderlyingDomain::Empty
+        }
     }
 }
 

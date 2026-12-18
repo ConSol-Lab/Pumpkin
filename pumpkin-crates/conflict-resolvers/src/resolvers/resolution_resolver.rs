@@ -206,15 +206,17 @@ impl ResolutionResolver {
             //
             // This is done in two steps:
             // 1) Pop the predicate last assigned on the trail from the nogood.
-            let next_predicate = self
+            let (next_predicate, trail_position) = self
                 .working_nogood
                 .pop_max_predicate(&self.predicate_id_generator, self.mode);
 
-            // 2) Get the reason for the predicate and add it to the nogood.
+            // 2) Get the reason for the predicate and add it to the nogood; the trail position is
+            //    already known from the heap, so it does not need to be looked up again.
             self.reason_buffer.clear();
 
-            let _ = context.get_propagation_reason(
+            let _ = context.get_propagation_reason_at(
                 next_predicate,
+                trail_position,
                 self.working_nogood
                     .get_current_nogood(&self.predicate_id_generator),
                 &mut self.reason_buffer,
@@ -546,7 +548,8 @@ mod tests {
         assert_eq!(
             resolver
                 .working_nogood
-                .pop_max_predicate(&resolver.predicate_id_generator, mode),
+                .pop_max_predicate(&resolver.predicate_id_generator, mode)
+                .0,
             predicate!(z >= 5)
         );
 
@@ -620,7 +623,8 @@ mod tests {
             assert_eq!(
                 resolver
                     .working_nogood
-                    .pop_max_predicate(&resolver.predicate_id_generator, mode),
+                    .pop_max_predicate(&resolver.predicate_id_generator, mode)
+                    .0,
                 predicate!(z >= 5)
             );
             assert!(!mode.should_continue_resolving(

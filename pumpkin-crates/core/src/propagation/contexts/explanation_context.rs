@@ -85,6 +85,12 @@ impl<'a> ExplanationContext<'a> {
     }
 
     /// Returns the [`Predicate`] which is being explained.
+    ///
+    /// If the propagation removed a range of values (see [`PropagationContext::remove_range`]),
+    /// then this is the disequality predicate for the first removed value; the explanation should
+    /// explain the removal of the whole range.
+    ///
+    /// [`PropagationContext::remove_range`]: crate::propagation::PropagationContext::remove_range
     pub fn get_predicate_to_be_explained(&self) -> Predicate {
         self.assignments
             .get_trail_entry(self.trail_position)

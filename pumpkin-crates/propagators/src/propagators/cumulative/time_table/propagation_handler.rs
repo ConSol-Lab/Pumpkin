@@ -376,65 +376,90 @@ impl CumulativePropagationHandler {
             profile.end,
         );
 
-        for time_point in lower_bound_removed_time_points..=upper_bound_removed_time_points {
-            if !context.contains(&propagating_task.start_variable, time_point) {
-                continue;
-            }
-
-            match self.explanation_type {
-                CumulativeExplanationType::Naive | CumulativeExplanationType::BigStep => {
-                    // We use the same procedure for the explanation using naive and bigstep, note
-                    // that `create_profile_explanation` uses the
-                    // explanation type to create the explanations.
-                    let explanation = self.create_profile_explanation(
-                        context,
-                        profile,
-                        capacity,
-                        propagating_task,
-                    );
-                    let predicate = predicate![propagating_task.start_variable != time_point];
-                    pumpkin_assert_extreme!(check_explanation(
-                        predicate,
-                        &explanation,
-                        context.domains()
-                    ));
-                    context.post(predicate, (explanation, &self.inference_code))?;
+        match self.explanation_type {
+            CumulativeExplanationType::Naive | CumulativeExplanationType::BigStep => {
+                // Naive and big-step explanations are created by the same procedure, since
+                // `create_profile_explanation` takes the explanation type into account.
+                //
+                // Such an explanation does not depend on the removed time-point.
+                // All time-points are therefore removed at once, with one explanation, which is
+                // not created when the time-points have already been removed.
+                if !context.contains_any_in_range(
+                    &propagating_task.start_variable,
+                    lower_bound_removed_time_points,
+                    upper_bound_removed_time_points,
+                ) {
+                    return Ok(());
                 }
-                CumulativeExplanationType::Pointwise => {
-                    // We split into two cases when determining the explanation of the profile
-                    // - Either the time-point is before the start of the profile; in which case the
-                    //   explanation for the removal of this time-point is that there is a profile
-                    //   point at the point `profile.start..time_point +
-                    //   propagating_task.processing_time - 1`. In this case, we pick the time point
-                    //   plus the processing time value until we reach the middle point of the
-                    //   profile in which case we always pick the middle point (this is an untested
-                    //   heuristic in terms of performance).
-                    // - Or the time-point is after the start of the profile in which case the
-                    //   explanation is simply that there is a profile at this time-point (which
-                    //   together with the propagating task would overflow the capacity)
-                    let corresponding_profile_explanation_point = if time_point < profile.start {
-                        min(
-                            time_point + propagating_task.processing_time - 1,
-                            (profile.end - profile.start) / 2 + profile.start,
-                        )
-                    } else {
-                        time_point
-                    };
 
-                    let explanation = create_pointwise_propagation_explanation(
-                        corresponding_profile_explanation_point,
-                        profile,
-                        capacity,
-                        propagating_task.resource_usage,
-                    )
-                    .collect();
-                    let predicate = predicate![propagating_task.start_variable != time_point];
-                    pumpkin_assert_extreme!(check_explanation(
-                        predicate,
-                        &explanation,
-                        context.domains()
-                    ));
-                    context.post(predicate, (explanation, &self.inference_code))?;
+                let explanation =
+                    self.create_profile_explanation(context, profile, capacity, propagating_task);
+                pumpkin_assert_extreme!(explains_removed_start_times(
+                    context,
+                    propagating_task,
+                    lower_bound_removed_time_points,
+                    upper_bound_removed_time_points,
+                    &explanation,
+                ));
+                let _ = context.remove_range(
+                    &propagating_task.start_variable,
+                    lower_bound_removed_time_points,
+                    upper_bound_removed_time_points,
+                    (explanation, &self.inference_code),
+                )?;
+            }
+            CumulativeExplanationType::Pointwise => {
+                // A pointwise explanation states that the profile overloads the resource at one
+                // time-point `t` together with `propagating_task`.
+                // It therefore explains the removal of every start time in
+                // `[t - processing_time + 1, t]`.
+                //
+                // We split the removed time-points into chunks of at most `processing_time`
+                // time-points, from left to right, and remove each chunk with one explanation.
+                // The explanation point of a chunk is its last start time
+                // `chunk_start + processing_time - 1`, or `profile.end` if that comes first.
+                // This point lies in the profile, since
+                // `chunk_start >= profile.start - processing_time + 1`.
+                pumpkin_assert_simple!(propagating_task.processing_time > 0);
+
+                let mut chunk_start = lower_bound_removed_time_points;
+                while chunk_start <= upper_bound_removed_time_points {
+                    let explanation_point = min(
+                        chunk_start + propagating_task.processing_time - 1,
+                        profile.end,
+                    );
+                    let chunk_end = min(explanation_point, upper_bound_removed_time_points);
+
+                    // A chunk whose time-points have all been removed needs no explanation.
+                    if context.contains_any_in_range(
+                        &propagating_task.start_variable,
+                        chunk_start,
+                        chunk_end,
+                    ) {
+                        let explanation: PropositionalConjunction =
+                            create_pointwise_propagation_explanation(
+                                explanation_point,
+                                profile,
+                                capacity,
+                                propagating_task.resource_usage,
+                            )
+                            .collect();
+                        pumpkin_assert_extreme!(explains_removed_start_times(
+                            context,
+                            propagating_task,
+                            chunk_start,
+                            chunk_end,
+                            &explanation,
+                        ));
+                        let _ = context.remove_range(
+                            &propagating_task.start_variable,
+                            chunk_start,
+                            chunk_end,
+                            (explanation, &self.inference_code),
+                        )?;
+                    }
+
+                    chunk_start = chunk_end + 1;
                 }
             }
         }
@@ -476,6 +501,25 @@ impl CumulativePropagationHandler {
             }
         }
     }
+}
+
+/// Returns whether `explanation` explains the removal of each start time of `task` in
+/// `start..=end` which is still in the domain.
+fn explains_removed_start_times<Var: IntegerVariable + 'static>(
+    context: &mut PropagationContext,
+    task: &Rc<Task<Var>>,
+    start: i32,
+    end: i32,
+    explanation: &PropositionalConjunction,
+) -> bool {
+    (start..=end).all(|start_time| {
+        !context.contains(&task.start_variable, start_time)
+            || check_explanation(
+                predicate![task.start_variable != start_time],
+                explanation,
+                context.domains(),
+            )
+    })
 }
 
 /// Creates an explanation of the conflict caused by `conflict_profile` based on the provided

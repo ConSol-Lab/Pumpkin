@@ -9,6 +9,7 @@ use crate::engine::notifications::OpaqueDomainEvent;
 use crate::engine::notifications::Watchers;
 use crate::engine::variables::AffineView;
 use crate::engine::variables::IntegerVariable;
+use crate::engine::variables::RangeOfUnderlyingDomain;
 use crate::predicates::Predicate;
 use crate::predicates::PredicateConstructor;
 use crate::predicates::PredicateType;
@@ -190,6 +191,18 @@ impl IntegerVariable for DomainId {
 
     fn get_holes(&self, assignments: &Assignments) -> impl Iterator<Item = i32> {
         assignments.get_holes(*self)
+    }
+
+    fn range_of_underlying_domain(&self, start: i32, end: i32) -> RangeOfUnderlyingDomain {
+        if start <= end {
+            RangeOfUnderlyingDomain::Domain {
+                domain_id: *self,
+                start,
+                end,
+            }
+        } else {
+            RangeOfUnderlyingDomain::Empty
+        }
     }
 }
 
