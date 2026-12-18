@@ -34,6 +34,18 @@
       "linear-sat-unsat"
     ],
     [
+      "--no-vsids-shared-activity",
+      "Disables sharing the activity of a predicate and its negation in the default search (VSIDS).",
+      "bool",
+      "false"
+    ],
+    [
+      "--vsids-phase-saving",
+      "Determines when the default search (VSIDS) applies phase-saving. [default: before-first-solution] [possible values: solution-guided, always, before-first-solution]",
+      "opt:solution-guided:always:before-first-solution",
+      "before-first-solution"
+    ],
+    [
       "--conflict-resolver",
       "Determines the conflict resolver. [default: one-uip] [possible values: no-learning, one-uip, all-decision, extended-cpip, bounds-extended-cpip]",
       "opt:no-learning:one-uip:all-decision:extended-cpip:bounds-extended-cpip",

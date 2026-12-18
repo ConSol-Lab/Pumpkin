@@ -1,3 +1,6 @@
+//! Defines [`Assignments`], the current domains of all integer variables together with the trail
+//! of every change made to them, so that earlier domains can be queried and restored.
+
 use crate::basic_types::Trail;
 use crate::containers::HashMap;
 use crate::containers::KeyedVec;

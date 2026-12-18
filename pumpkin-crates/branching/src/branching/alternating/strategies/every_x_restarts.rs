@@ -93,6 +93,7 @@ impl AlternatingStrategy for EveryXRestarts {
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_core::Solver;
     use pumpkin_core::branching::Brancher;
     use pumpkin_core::branching::BrancherEvent;
     use pumpkin_core::branching::SelectionContext;
@@ -102,6 +103,8 @@ mod tests {
     use crate::DefaultBrancher;
     use crate::branching::alternating::alternating_brancher::AlternatingBrancher;
     use crate::branching::alternating::every_x_restarts::EveryXRestarts;
+    use crate::branching::autonomous_search::ActivitySharing;
+    use crate::branching::autonomous_search::PhaseSaving;
     use crate::testing::TestRandom;
 
     #[test]
@@ -111,8 +114,10 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::default_over_all_variables(&Solver::default()),
             EveryXRestarts::new(1),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         assert!(!brancher.is_using_default_brancher());
@@ -138,8 +143,10 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::default_over_all_variables(&Solver::default()),
             EveryXRestarts::new(2),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         assert!(!brancher.is_using_default_brancher());
@@ -176,8 +183,14 @@ mod tests {
         let mut context = SelectionContext::new(&state, &mut test_rng);
         let mut brancher = AlternatingBrancher::new_from_domains(
             state.get_domain_ids(),
-            DefaultBrancher::new_from_domains(state.get_domain_ids()),
+            DefaultBrancher::new_from_domains(
+                state.get_domain_ids(),
+                ActivitySharing::default(),
+                PhaseSaving::default(),
+            ),
             EveryXRestarts::new(1),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         for _ in 0..5 {
@@ -207,6 +220,8 @@ mod tests {
             state.get_domain_ids(),
             StaticBrancher,
             EveryXRestarts::new(2),
+            ActivitySharing::default(),
+            PhaseSaving::default(),
         );
 
         // First considered restart: no switch, so the restart is pointless for the static
