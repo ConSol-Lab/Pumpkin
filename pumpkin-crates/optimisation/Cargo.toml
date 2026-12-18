@@ -11,7 +11,7 @@ description = "The optimisation procedures of the Pumpkin constraint programming
 workspace = true
 
 [dependencies]
-pumpkin-core = { version = "0.5.0", path = "../core" }
+pumpkin-core = { version = "0.6.0", path = "../core" }
 clap = { version = "4.5.40", optional = true, features=["derive"] }
 
 [features]
