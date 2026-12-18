@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use pumpkin_branching::branching::alternating::AlternatingBrancher;
-use pumpkin_branching::branching::alternating::every_x_restarts::EveryXRestarts;
+use pumpkin_branching::branching::alternating::every_decision::EveryDecision;
 use pumpkin_branching::branching::alternating::until_solution::UntilSolution;
 use pumpkin_branching::branching::autonomous_search::ActivitySharing;
 use pumpkin_branching::branching::autonomous_search::PhaseSaving;
@@ -24,10 +24,6 @@ use pumpkin_solver::Solver;
 use pumpkin_solver::core::branching::Brancher;
 #[cfg(doc)]
 use pumpkin_solver::core::constraints::cumulative;
-use pumpkin_solver::core::optimisation::OptimisationDirection;
-use pumpkin_solver::core::optimisation::OptimisationStrategy;
-use pumpkin_solver::core::optimisation::linear_sat_unsat::LinearSatUnsat;
-use pumpkin_solver::core::optimisation::linear_unsat_sat::LinearUnsatSat;
 use pumpkin_solver::core::results::OptimisationResult;
 use pumpkin_solver::core::results::ProblemSolution;
 use pumpkin_solver::core::results::SatisfactionResult;
@@ -38,6 +34,10 @@ use pumpkin_solver::core::termination::SolutionLimit;
 use pumpkin_solver::core::termination::TerminationCondition;
 use pumpkin_solver::core::termination::TimeBudget;
 use pumpkin_solver::core::variables::DomainId;
+use pumpkin_solver::optimisation::OptimisationDirection;
+use pumpkin_solver::optimisation::OptimisationStrategy;
+use pumpkin_solver::optimisation::linear_sat_unsat::LinearSatUnsat;
+use pumpkin_solver::optimisation::linear_unsat_sat::LinearUnsatSat;
 
 use self::instance::FlatZincInstance;
 use self::instance::Output;
@@ -177,28 +177,29 @@ pub(crate) fn solve<R: ConflictResolver>(
     let init_time = init_start_time.elapsed();
 
     let mut brancher = if options.free_search {
-        // The free search flag is active
-        if instance.objective_function.is_some() {
-            // If there is an objective, then we use the provided search until the first solution,
-            // and then we switch to default search
-            DynamicBrancher::new(vec![Box::new(AlternatingBrancher::new(
+        // The free search flag is active; we alternate between the provided search and the
+        // default search on every decision. If there is an objective, then we only do so until
+        // the first solution, and then we switch to the default search.
+        let search = instance.search.expect("Expected a search to be defined");
+        let brancher: Box<dyn Brancher> = if instance.objective_function.is_some() {
+            Box::new(AlternatingBrancher::new(
                 &solver,
-                instance.search.expect("Expected a search to be defined"),
-                UntilSolution::new(EveryXRestarts::new(1)),
+                search,
+                UntilSolution::new(EveryDecision::default()),
                 options.vsids_activity_sharing,
                 options.vsids_phase_saving,
-            ))])
+            ))
         } else {
-            // If there is no objective, then we alternate between the provided strategy and the
-            // default search every restart
-            DynamicBrancher::new(vec![Box::new(AlternatingBrancher::new(
+            Box::new(AlternatingBrancher::new(
                 &solver,
-                instance.search.expect("Expected a search to be defined"),
-                EveryXRestarts::new(1),
+                search,
+                EveryDecision::default(),
                 options.vsids_activity_sharing,
                 options.vsids_phase_saving,
-            ))])
-        }
+            ))
+        };
+
+        DynamicBrancher::new(vec![brancher])
     } else {
         instance.search.expect("Expected a search to be defined")
     };
