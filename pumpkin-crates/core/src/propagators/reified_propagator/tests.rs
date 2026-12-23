@@ -24,13 +24,13 @@ use crate::propagation::PropagatorSpec;
 use crate::propagation::ReadDomains;
 use crate::propagation::RuntimeCheckers;
 use crate::state::Conflict;
-use crate::variables::DomainId;
+use crate::variables::IntegerVariable;
 
 #[test]
-fn a_detected_inconsistency_is_given_as_reason_for_propagating_reification_literal_to_false() {
+fn a_detected_inconsistency_is_given_as_reason_for_propagating_reification_predicate_to_false() {
     let mut solver = TestSolver::default();
 
-    let reification_literal = solver.new_literal();
+    let reification_predicate = solver.new_literal();
     let a = solver.new_variable(1, 1);
     let b = solver.new_variable(2, 2);
 
@@ -60,21 +60,21 @@ fn a_detected_inconsistency_is_given_as_reason_for_propagating_reification_liter
                     })
                 },
             ),
-            reification_literal,
+            reification_predicate,
         })
         .expect("no conflict");
 
-    assert!(solver.is_literal_false(reification_literal));
+    assert!(solver.is_literal_false(reification_predicate));
 
-    let reason = solver.get_reason_bool(reification_literal, false);
+    let reason = solver.get_reason_bool(reification_predicate, false);
     assert_eq!(reason, triggered_conflict);
 }
 
 #[test]
-fn a_true_literal_is_added_to_reason_for_propagation() {
+fn a_true_predicate_is_added_to_reason_for_propagation() {
     let mut solver = TestSolver::default();
 
-    let reification_literal = solver.new_literal();
+    let reification_predicate = solver.new_literal();
     let var = solver.new_variable(1, 5);
 
     let propagator = solver
@@ -93,29 +93,29 @@ fn a_true_literal_is_added_to_reason_for_propagation() {
                 },
                 |_: Domains| None,
             ),
-            reification_literal,
+            reification_predicate,
         })
         .expect("no conflict");
 
     solver.assert_bounds(var, 1, 5);
 
-    let _ = solver.set_literal(reification_literal, true);
+    let _ = solver.set_literal(reification_predicate, true);
     solver.propagate(propagator).expect("no conflict");
 
     solver.assert_bounds(var, 3, 5);
     let reason = solver.get_reason_int(predicate![var >= 3]);
     assert_eq!(
         reason,
-        PropositionalConjunction::from(reification_literal.get_true_predicate())
+        PropositionalConjunction::from(reification_predicate)
     );
 }
 
 #[test]
-fn a_true_literal_is_added_to_a_conflict_conjunction() {
+fn a_true_predicate_is_added_to_a_conflict_conjunction() {
     let mut solver = TestSolver::default();
 
-    let reification_literal = solver.new_literal();
-    let _ = solver.set_literal(reification_literal, true);
+    let reification_predicate = solver.new_literal();
+    let _ = solver.set_literal(reification_predicate, true);
 
     let var = solver.new_variable(1, 1);
     let inference_code = solver.accept_inferences_by(ConstraintTag::create_from_index(0), Unknown);
@@ -133,7 +133,7 @@ fn a_true_literal_is_added_to_a_conflict_conjunction() {
                 },
                 |_: Domains| None,
             ),
-            reification_literal,
+            reification_predicate,
         })
         .expect_err("eagerly triggered the conflict");
 
@@ -141,10 +141,7 @@ fn a_true_literal_is_added_to_a_conflict_conjunction() {
         Conflict::Propagator(conflict_nogood) => {
             assert_eq!(
                 conflict_nogood.conjunction,
-                PropositionalConjunction::from(vec![
-                    reification_literal.get_true_predicate(),
-                    predicate![var >= 1]
-                ])
+                PropositionalConjunction::from(vec![reification_predicate, predicate![var >= 1]])
             )
         }
 
@@ -156,7 +153,7 @@ fn a_true_literal_is_added_to_a_conflict_conjunction() {
 fn notify_propagator_is_enqueued_if_inconsistency_can_be_detected() {
     let mut solver = TestSolver::default();
 
-    let reification_literal = solver.new_literal();
+    let reification_predicate = solver.new_literal();
     let var = solver.new_variable(1, 5);
 
     let inference_code = solver.accept_inferences_by(ConstraintTag::create_from_index(0), Unknown);
@@ -178,7 +175,7 @@ fn notify_propagator_is_enqueued_if_inconsistency_can_be_detected() {
                 },
             )
             .with_variables(&[var]),
-            reification_literal,
+            reification_predicate,
         })
         .expect("No conflict expected");
 
@@ -186,16 +183,53 @@ fn notify_propagator_is_enqueued_if_inconsistency_can_be_detected() {
     assert!(matches!(enqueue, EnqueueDecision::Enqueue))
 }
 
-#[derive(Clone)]
-struct GenericPropagator<Propagation, ConsistencyCheck> {
-    propagation: Propagation,
-    consistency_check: ConsistencyCheck,
-    variables_to_register: Vec<DomainId>,
+#[test]
+fn a_propagator_over_only_literals_can_be_reified() {
+    let mut solver = TestSolver::default();
+
+    let reification_predicate = solver.new_literal();
+    let predicate = solver.new_literal();
+
+    let propagator = solver
+        .new_propagator(ReifiedPropagatorArgs {
+            propagator: GenericPropagator::new(
+                vec![predicate],
+                move |mut ctx: PropagationContext| {
+                    ctx.post(
+                        predicate,
+                        (
+                            conjunction!(),
+                            &InferenceCode::unknown_label(ConstraintTag::create_from_index(0)),
+                        ),
+                    )?;
+                    Ok(())
+                },
+                |_: Domains| None,
+            ),
+            reification_predicate,
+        })
+        .expect("no conflict");
+    assert!(!solver.is_literal_false(!predicate));
+
+    solver
+        .set_literal(reification_predicate, true)
+        .expect("no empty domain");
+    solver.propagate(propagator).expect("no conflict");
+
+    assert!(solver.is_literal_false(!predicate));
 }
 
-impl<Propagation, ConsistencyCheck> PropagatorConstructor
-    for GenericPropagator<Propagation, ConsistencyCheck>
+#[derive(Clone)]
+struct GenericPropagator<Var, Propagation, ConsistencyCheck> {
+    propagation: Propagation,
+    consistency_check: ConsistencyCheck,
+    variables_to_register: Vec<Var>,
+}
+
+impl<Var, Propagation, ConsistencyCheck> PropagatorConstructor
+    for GenericPropagator<Var, Propagation, ConsistencyCheck>
 where
+    Var: IntegerVariable + 'static,
     Propagation: Fn(PropagationContext) -> PropagationStatusCP + 'static + Clone,
     ConsistencyCheck: Fn(Domains) -> Option<PropagatorConflict> + 'static + Clone,
 {
@@ -216,8 +250,10 @@ where
     }
 }
 
-impl<Propagation, ConsistencyCheck> Propagator for GenericPropagator<Propagation, ConsistencyCheck>
+impl<Var, Propagation, ConsistencyCheck> Propagator
+    for GenericPropagator<Var, Propagation, ConsistencyCheck>
 where
+    Var: IntegerVariable + 'static,
     Propagation: Fn(PropagationContext) -> PropagationStatusCP + 'static + Clone,
     ConsistencyCheck: Fn(Domains) -> Option<PropagatorConflict> + 'static + Clone,
 {
@@ -234,13 +270,14 @@ where
     }
 }
 
-impl<Propagation, ConsistencyCheck> GenericPropagator<Propagation, ConsistencyCheck>
+impl<Var, Propagation, ConsistencyCheck> GenericPropagator<Var, Propagation, ConsistencyCheck>
 where
+    Var: Clone,
     Propagation: Fn(PropagationContext) -> PropagationStatusCP,
     ConsistencyCheck: Fn(Domains) -> Option<PropagatorConflict>,
 {
     pub(crate) fn new(
-        variables_to_register: Vec<DomainId>,
+        variables_to_register: Vec<Var>,
         propagation: Propagation,
         consistency_check: ConsistencyCheck,
     ) -> Self {
@@ -251,7 +288,7 @@ where
         }
     }
 
-    pub(crate) fn with_variables(mut self, variables: &[DomainId]) -> Self {
+    pub(crate) fn with_variables(mut self, variables: &[Var]) -> Self {
         // Necessary for ensuring that the local IDs are correct when notifying
         self.variables_to_register = variables.into();
         self

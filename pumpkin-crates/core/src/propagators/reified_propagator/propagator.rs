@@ -13,7 +13,6 @@ use crate::propagation::Propagator;
 use crate::propagation::ReadDomains;
 use crate::pumpkin_assert_simple;
 use crate::state::Conflict;
-use crate::variables::Literal;
 
 /// Propagator for the constraint `r -> p`, where `r` is a Boolean literal and `p` is an arbitrary
 /// propagator.
@@ -25,12 +24,12 @@ use crate::variables::Literal;
 #[derive(Clone, Debug)]
 pub struct ReifiedPropagator<WrappedPropagator> {
     pub(super) propagator: WrappedPropagator,
-    pub(super) reification_literal: Literal,
+    pub(super) reification_predicate: Predicate,
     /// The formatted name of the propagator.
     pub(super) name: String,
-    /// The `LocalId` of the reification literal. Is guaranteed to be a larger ID than any of the
+    /// The `LocalId` of the reification predicate. Is guaranteed to be a larger ID than any of the
     /// registered ids of the wrapped propagator.
-    pub(super) reification_literal_id: LocalId,
+    pub(super) reification_predicate_id: LocalId,
 
     /// Holds the lazy explanations.
     pub(super) reason_buffer: Vec<Predicate>,
@@ -43,20 +42,20 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
         local_id: LocalId,
         event: OpaqueDomainEvent,
     ) -> EnqueueDecision {
-        if local_id < self.reification_literal_id {
+        if local_id < self.reification_predicate_id {
             let decision = self.propagator.notify(context.reborrow(), local_id, event);
             self.filter_enqueue_decision(context, decision)
         } else {
-            pumpkin_assert_simple!(local_id == self.reification_literal_id);
+            pumpkin_assert_simple!(local_id == self.reification_predicate_id);
             EnqueueDecision::Enqueue
         }
     }
 
     fn notify_backtrack(&mut self, context: Domains, local_id: LocalId, event: OpaqueDomainEvent) {
-        if local_id < self.reification_literal_id {
+        if local_id < self.reification_predicate_id {
             self.propagator.notify_backtrack(context, local_id, event)
         } else {
-            pumpkin_assert_simple!(local_id == self.reification_literal_id);
+            pumpkin_assert_simple!(local_id == self.reification_predicate_id);
         }
     }
 
@@ -71,8 +70,8 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
     fn propagate(&mut self, mut context: PropagationContext) -> PropagationStatusCP {
         self.propagate_reification(&mut context)?;
 
-        if context.evaluate_literal(self.reification_literal) == Some(true) {
-            context.with_reification(self.reification_literal);
+        if context.evaluate_predicate(self.reification_predicate) == Some(true) {
+            context.with_reification(self.reification_predicate);
 
             let result = self.propagator.propagate(context);
 
@@ -89,8 +88,8 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
     fn propagate_from_scratch(&self, mut context: PropagationContext) -> PropagationStatusCP {
         self.propagate_reification(&mut context)?;
 
-        if context.evaluate_literal(self.reification_literal) == Some(true) {
-            context.with_reification(self.reification_literal);
+        if context.evaluate_predicate(self.reification_predicate) == Some(true) {
+            context.with_reification(self.reification_predicate);
 
             let result = self.propagator.propagate_from_scratch(context);
 
@@ -105,8 +104,7 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
         let inference_code = inner.inference_code;
 
         self.reason_buffer.clear();
-        self.reason_buffer
-            .push(self.reification_literal.get_true_predicate());
+        self.reason_buffer.push(self.reification_predicate);
         self.reason_buffer.extend(inner.predicates);
 
         LazyExplanation {
@@ -119,9 +117,7 @@ impl<WrappedPropagator: Propagator + Clone> Propagator for ReifiedPropagator<Wra
 impl<Prop: Propagator + Clone> ReifiedPropagator<Prop> {
     fn map_propagation_status(&self, mut status: PropagationStatusCP) -> PropagationStatusCP {
         if let Err(Conflict::Propagator(ref mut conflict)) = status {
-            conflict
-                .conjunction
-                .push(self.reification_literal.get_true_predicate());
+            conflict.conjunction.push(self.reification_predicate);
         }
         status
     }
@@ -130,13 +126,13 @@ impl<Prop: Propagator + Clone> ReifiedPropagator<Prop> {
     where
         Prop: Propagator,
     {
-        if context.evaluate_literal(self.reification_literal) == Some(true) {
+        if context.evaluate_predicate(self.reification_predicate) == Some(true) {
             return Ok(());
         }
 
         if let Some(conflict) = self.propagator.detect_inconsistency(context.domains()) {
             context.post(
-                self.reification_literal.get_false_predicate(),
+                !self.reification_predicate,
                 (conflict.conjunction, &conflict.inference_code),
             )?;
         }
@@ -154,13 +150,13 @@ impl<Prop: Propagator + Clone> ReifiedPropagator<Prop> {
             return EnqueueDecision::Skip;
         }
 
-        if context.evaluate_literal(self.reification_literal) == Some(true) {
+        if context.evaluate_predicate(self.reification_predicate) == Some(true) {
             // If the propagator would have enqueued and the literal is true then the reified
             // propagator is also enqueued
             return EnqueueDecision::Enqueue;
         }
 
-        if context.evaluate_literal(self.reification_literal) != Some(false)
+        if context.evaluate_predicate(self.reification_predicate) != Some(false)
             && self
                 .propagator
                 .detect_inconsistency(context.domains())

@@ -83,6 +83,27 @@ fn propagates_correctly_through_a_negative_affine_view() {
 }
 
 #[test]
+fn explains_using_the_bounds_used_for_propagation() {
+    // The propagation of `b` uses the bounds of `a` from before `a` was propagated in the
+    // same call; propagating `[a >= -1]` fixes `a` to 0 (due to the hole at -1). The
+    // explanation of `[b <= -1]` should use the bounds that were used for the propagation
+    // (i.e., `a` in [-2, 0]) rather than the bounds at the trail position of `[b <= -1]` (i.e.,
+    // `a` in [0, 0], for which the quotient is undefined).
+    let mut state = State::default();
+    let a = state.new_sparse_variable(vec![-2, 0], None);
+    let b = state.new_sparse_variable(vec![-1, 1], None);
+    let c = state.new_interval_variable(1, 1, None);
+    new_propagator(&mut state, a, b, c);
+
+    let _ = state
+        .propagate_to_fixed_point()
+        .expect_err("a * b = c has no solution");
+
+    let reason = reason_for(&mut state, predicate![b <= -1]);
+    assert_eq!(conjunction!([c >= 1] & [a >= -2] & [a <= 0]), reason);
+}
+
+#[test]
 fn both_negative_propagates_bounds_c() {
     let mut state = State::default();
     let a = state.new_interval_variable(-5, -2, None);
