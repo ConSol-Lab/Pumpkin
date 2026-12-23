@@ -51,7 +51,6 @@ use crate::statistics::log_statistic;
 use crate::variables::DomainGeneratorIterator;
 use crate::variables::DomainId;
 use crate::variables::IntegerVariable;
-use crate::variables::Literal;
 
 /// The [`State`] is the container of variables and propagators.
 ///
@@ -165,12 +164,12 @@ impl State {
     /// unique. If the state already contains a domain with the given name, then this function
     /// will panic.
     ///
-    /// Creation of new [`Literal`]s is not influenced by the current checkpoint of the state.
-    /// If a [`Literal`] is created at a non-zero checkpoint, then it will _not_ 'disappear'
+    /// Creation of new [`Predicate`]s is not influenced by the current checkpoint of the state.
+    /// If a [`Predicate`] is created at a non-zero checkpoint, then it will _not_ 'disappear'
     /// when backtracking past the checkpoint where the domain was created.
-    pub fn new_literal(&mut self, name: Option<Arc<str>>) -> Literal {
+    pub fn new_literal(&mut self, name: Option<Arc<str>>) -> Predicate {
         let domain_id = self.new_interval_variable(0, 1, name);
-        Literal::new(domain_id)
+        predicate![domain_id >= 1]
     }
 
     /// Creates a new interval variable with the given lower and upper bound.
@@ -266,14 +265,6 @@ impl State {
         self.assignments.get_checkpoint_for_predicate(&predicate)
     }
 
-    /// Returns the truth value of the provided [`Literal`].
-    ///
-    /// If the [`Literal`] is assigned in the current [`State`] then [`Some`] containing whether
-    /// the [`Literal`] is satisfied or falsified is returned. Otherwise, [`None`] is returned.
-    pub fn get_literal_value(&self, literal: Literal) -> Option<bool> {
-        self.truth_value(literal.get_true_predicate())
-    }
-
     /// Returns the number of created checkpoints.
     pub fn get_checkpoint(&self) -> usize {
         self.assignments.get_checkpoint()
@@ -360,6 +351,21 @@ impl State {
 
             self.notification_engine
                 .register(domain_id, events, propagator_var);
+        }
+
+        for (predicate, events, local_id) in registration.iter_predicate_events() {
+            let propagator_var = PropagatorVarId {
+                propagator: original_handle.propagator_id(),
+                variable: local_id,
+            };
+
+            self.notification_engine.watch_predicate_events(
+                predicate,
+                events,
+                propagator_var,
+                &mut self.trailed_values,
+                &self.assignments,
+            );
         }
 
         if cfg!(feature = "check-propagations") {
@@ -602,7 +608,8 @@ impl State {
             propagator.synchronise(context.reborrow());
         }
 
-        let _ = self.notification_engine.process_backtrack_events(
+        self.notification_engine.process_backtrack_events(
+            checkpoint,
             &self.assignments,
             &mut self.trailed_values,
             &mut self.propagators,
@@ -633,7 +640,14 @@ impl State {
     ///
     /// Once the [`State`] is conflicting, then the only operation that is defined is
     /// [`State::restore_to`]. All other operations and queries on the state are undetermined.
-    fn propagate(&mut self, propagator_id: PropagatorId) -> Result<(), Conflict> {
+    pub fn propagate<P>(&mut self, propagator_handle: PropagatorHandle<P>) -> Result<(), Conflict> {
+        self.propagate_by_id(propagator_handle.propagator_id())
+    }
+
+    /// Performs the internal propagation based on the [`PropagatorId`].
+    ///
+    /// See [`State::Propagate`] for documentation.
+    fn propagate_by_id(&mut self, propagator_id: PropagatorId) -> Result<(), Conflict> {
         self.statistics.num_propagators_called += 1;
 
         let num_trail_entries_before = self.assignments.num_trail_entries();
@@ -704,7 +718,7 @@ impl State {
     ///
     /// Panics when the conflict checker rejects the conflict.
     #[cfg(feature = "check-propagations")]
-    fn check_conflict(&mut self, conflict: &Conflict) {
+    fn check_conflict(&self, conflict: &Conflict) {
         if let Conflict::Propagator(propagator_conflict) = conflict {
             self.run_checker(
                 propagator_conflict.conjunction.clone(),
@@ -778,7 +792,7 @@ impl State {
 
         // Keep propagating until there are unprocessed propagators, or a conflict is detected.
         while let Some(propagator_id) = self.propagator_queue.pop() {
-            self.propagate(propagator_id)?;
+            self.propagate_by_id(propagator_id)?;
         }
 
         // Only check fixed point propagation if there was no reported conflict,
@@ -994,7 +1008,6 @@ impl State {
                     reason_buffer.extend(std::iter::once(trail_entry.predicate));
                 }
                 (PredicateType::LowerBound, PredicateType::Equal) => {
-                    let domain_id = predicate.get_domain();
                     let equality_constant = predicate.get_right_hand_side();
                     // The input predicate is an equality predicate, and the trail predicate
                     // is a lower bound predicate. This means that the time of posting the
@@ -1008,14 +1021,13 @@ impl State {
                     // For example, {1, 2, 3, 10}, then posting [x >= 5] will raise the
                     // lower bound to x >= 10.
 
-                    let predicate_lb = predicate!(domain_id >= equality_constant);
-                    let predicate_ub = predicate!(domain_id <= equality_constant);
+                    let predicate_lb = predicate!(predicate.get_domain() >= equality_constant);
+                    let predicate_ub = predicate!(predicate.get_domain() <= equality_constant);
                     reason_buffer.extend(std::iter::once(predicate_lb));
                     reason_buffer.extend(std::iter::once(predicate_ub));
                 }
                 (PredicateType::UpperBound, PredicateType::UpperBound) => {
                     let trail_upper_bound = trail_entry.predicate.get_right_hand_side();
-                    let domain_id = predicate.get_domain();
                     let input_upper_bound = predicate.get_right_hand_side();
                     // Both the input and trail predicates are upper bound predicates.
                     // There are two scenarios to consider:
@@ -1038,8 +1050,10 @@ impl State {
                         // The reason of the input predicate [x <= a] is computed recursively as
                         // the reason for [x <= a + 1] & [x != a + 1].
 
-                        let new_ub_predicate = predicate!(domain_id <= input_upper_bound + 1);
-                        let not_equal_predicate = predicate!(domain_id != input_upper_bound + 1);
+                        let new_ub_predicate =
+                            predicate!(predicate.get_domain() <= input_upper_bound + 1);
+                        let not_equal_predicate =
+                            predicate!(predicate.get_domain() != input_upper_bound + 1);
                         reason_buffer.extend(std::iter::once(new_ub_predicate));
                         reason_buffer.extend(std::iter::once(not_equal_predicate));
                     }
@@ -1058,7 +1072,6 @@ impl State {
                     reason_buffer.extend(std::iter::once(trail_entry.predicate));
                 }
                 (PredicateType::UpperBound, PredicateType::Equal) => {
-                    let domain_id = predicate.get_domain();
                     let equality_constant = predicate.get_right_hand_side();
                     // The input predicate is an equality predicate, and the trail predicate
                     // is an upper bound predicate. This means that the time of posting the
@@ -1075,14 +1088,13 @@ impl State {
                     // Note that it could be that one of the two predicates are decision
                     // predicates, so we need to use the substitute functions.
 
-                    let predicate_lb = predicate!(domain_id >= equality_constant);
-                    let predicate_ub = predicate!(domain_id <= equality_constant);
+                    let predicate_lb = predicate!(predicate.get_domain() >= equality_constant);
+                    let predicate_ub = predicate!(predicate.get_domain() <= equality_constant);
                     reason_buffer.extend(std::iter::once(predicate_lb));
                     reason_buffer.extend(std::iter::once(predicate_ub));
                 }
                 (PredicateType::NotEqual, PredicateType::LowerBound) => {
                     let not_equal_constant = trail_entry.predicate.get_right_hand_side();
-                    let domain_id = predicate.get_domain();
                     let input_lower_bound = predicate.get_right_hand_side();
                     // The trail predicate is not equals, but the input predicate is a lower
                     // bound predicate. This means that creating the hole in the domain resulted
@@ -1097,15 +1109,16 @@ impl State {
 
                     // The reason for the input predicate [x >= a] is computed recursively as
                     // the reason for [x >= a - 1] & [x != a - 1].
-                    let new_lb_predicate = predicate!(domain_id >= input_lower_bound - 1);
-                    let new_not_equals_predicate = predicate!(domain_id != input_lower_bound - 1);
+                    let new_lb_predicate =
+                        predicate!(predicate.get_domain() >= input_lower_bound - 1);
+                    let new_not_equals_predicate =
+                        predicate!(predicate.get_domain() != input_lower_bound - 1);
 
                     reason_buffer.extend(std::iter::once(new_lb_predicate));
                     reason_buffer.extend(std::iter::once(new_not_equals_predicate));
                 }
                 (PredicateType::NotEqual, PredicateType::UpperBound) => {
                     let not_equal_constant = trail_entry.predicate.get_right_hand_side();
-                    let domain_id = predicate.get_domain();
                     let input_upper_bound = predicate.get_right_hand_side();
                     // The trail predicate is not equals, but the input predicate is an upper
                     // bound predicate. This means that creating the hole in the domain resulted
@@ -1120,14 +1133,15 @@ impl State {
 
                     // The reason for the input predicate [x <= a] is computed recursively as
                     // the reason for [x <= a + 1] & [x != a + 1].
-                    let new_ub_predicate = predicate!(domain_id <= input_upper_bound + 1);
-                    let new_not_equals_predicate = predicate!(domain_id != input_upper_bound + 1);
+                    let new_ub_predicate =
+                        predicate!(predicate.get_domain() <= input_upper_bound + 1);
+                    let new_not_equals_predicate =
+                        predicate!(predicate.get_domain() != input_upper_bound + 1);
 
                     reason_buffer.extend(std::iter::once(new_ub_predicate));
                     reason_buffer.extend(std::iter::once(new_not_equals_predicate));
                 }
                 (PredicateType::NotEqual, PredicateType::Equal) => {
-                    let domain_id = predicate.get_domain();
                     let equality_constant = predicate.get_right_hand_side();
                     // The trail predicate is not equals, but the input predicate is
                     // equals. The only time this could is when the not equals forces the
@@ -1137,8 +1151,8 @@ impl State {
                     // Note that it could be that one of the two predicates are decision
                     // predicates, so we need to use the substitute functions.
 
-                    let predicate_lb = predicate!(domain_id >= equality_constant);
-                    let predicate_ub = predicate!(domain_id <= equality_constant);
+                    let predicate_lb = predicate!(predicate.get_domain() >= equality_constant);
+                    let predicate_ub = predicate!(predicate.get_domain() <= equality_constant);
 
                     reason_buffer.extend(std::iter::once(predicate_lb));
                     reason_buffer.extend(std::iter::once(predicate_ub));

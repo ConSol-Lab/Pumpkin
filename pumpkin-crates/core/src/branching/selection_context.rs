@@ -1,3 +1,6 @@
+//! Defines [`SelectionContext`], the view of the solver state that a [`Brancher`] uses to select
+//! its next decision.
+
 use std::fmt::Debug;
 
 use crate::basic_types::Random;

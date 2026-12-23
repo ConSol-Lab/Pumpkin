@@ -9,10 +9,11 @@ use pumpkin_branching::value_selection::InDomainMax;
 use pumpkin_branching::value_selection::InDomainMin;
 use pumpkin_branching::variable_selection::InputOrder;
 use pumpkin_solver::core::branching::Brancher;
+use pumpkin_solver::core::predicates::Predicate;
 use pumpkin_solver::core::variables::DomainId;
-use pumpkin_solver::core::variables::Literal;
 
 use super::context::CompilationContext;
+use crate::flatzinc::FlatZincOptions;
 use crate::flatzinc::ast::FlatZincAst;
 use crate::flatzinc::ast::Search;
 use crate::flatzinc::ast::SearchStrategy;
@@ -25,14 +26,15 @@ pub(crate) fn run(
     ast: &FlatZincAst,
     context: &mut CompilationContext,
     objective: Option<FlatzincObjective>,
+    options: &FlatZincOptions,
 ) -> Result<DynamicBrancher, FlatZincError> {
-    create_from_search_strategy(&ast.search, context, true, objective)
+    create_from_search_strategy(&ast.search, context, true, objective, options)
 }
 
 fn get_bool_variables(
     context: &mut CompilationContext,
     variables: &AnnExpr,
-) -> Result<Vec<Literal>, FlatZincError> {
+) -> Result<Vec<Predicate>, FlatZincError> {
     Ok(match variables {
         AnnExpr::String(identifier) => {
             vec![context.resolve_bool_variable_from_identifier(identifier)?]
@@ -61,6 +63,7 @@ fn create_from_search_strategy(
     context: &mut CompilationContext,
     append_default_search: bool,
     objective: Option<FlatzincObjective>,
+    options: &FlatZincOptions,
 ) -> Result<DynamicBrancher, FlatZincError> {
     let mut brancher = match strategy {
         Search::Bool(SearchStrategy {
@@ -103,7 +106,7 @@ fn create_from_search_strategy(
                     .iter()
                     .map(|strategy| {
                         let downcast: Box<dyn Brancher> = Box::new(
-                            create_from_search_strategy(strategy, context, false, objective)
+                            create_from_search_strategy(strategy, context, false, objective, options)
                                 .expect("Expected nested sequential strategy to be able to be created"),
                         );
                         downcast
@@ -148,9 +151,7 @@ fn create_from_search_strategy(
                     AnnExpr::Expr(expr) => {
                             let bool_variable_array = context
                                 .resolve_bool_variable_array(expr)?
-                                .iter()
-                                .map(|literal| literal.get_integer_variable())
-                                .collect::<Vec<_>>();
+                                .to_vec();
 
                             match values {
                                     AnnExpr::Expr(expr) => {
@@ -186,7 +187,7 @@ fn create_from_search_strategy(
                         , "Expected warm start strategy to consist of either `warm_start` or other `warm_start_array` annotations"
                         );
                         let downcast: Box<dyn Brancher> = Box::new(
-                            create_from_search_strategy(strategy, context, false, objective)
+                            create_from_search_strategy(strategy, context, false, objective, options)
                                 .expect("Expected nested sequential strategy to be able to be created"),
                         );
                         downcast
@@ -211,8 +212,10 @@ fn create_from_search_strategy(
             )),
             None => {}
         }
-        brancher.add_brancher(Box::new(DefaultBrancher::default_over_all_variables(
+        brancher.add_brancher(Box::new(DefaultBrancher::with_options(
             context.solver,
+            options.vsids_activity_sharing,
+            options.vsids_phase_saving,
         )));
     }
 
@@ -231,7 +234,7 @@ fn create_search_over_domains(
 }
 
 fn create_search_over_propositional_variables(
-    search_variables: &[Literal],
+    search_variables: &[Predicate],
     variable_selection_strategy: &VariableSelectionStrategy,
     value_selection_strategy: &ValueSelectionStrategy,
 ) -> DynamicBrancher {
