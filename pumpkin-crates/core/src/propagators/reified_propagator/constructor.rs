@@ -1,19 +1,19 @@
 use pumpkin_checking::checkers::ReifiedChecker;
 
 use super::ReifiedPropagator;
+use crate::predicates::Predicate;
 use crate::propagation::DomainEvents;
 use crate::propagation::Propagator;
 use crate::propagation::PropagatorConstructor;
 use crate::propagation::PropagatorConstructorContext;
 use crate::propagation::PropagatorSpec;
 use crate::propagation::RuntimeCheckers;
-use crate::variables::Literal;
 
 /// A [`PropagatorConstructor`] for the reified propagator.
 #[derive(Clone, Debug)]
 pub struct ReifiedPropagatorArgs<WrappedArgs> {
     pub propagator: WrappedArgs,
-    pub reification_literal: Literal,
+    pub reification_predicate: Predicate,
 }
 
 impl<WrappedArgs, WrappedPropagator> PropagatorConstructor for ReifiedPropagatorArgs<WrappedArgs>
@@ -29,7 +29,7 @@ where
     ) -> PropagatorSpec<Self::PropagatorImpl> {
         let ReifiedPropagatorArgs {
             propagator,
-            reification_literal,
+            reification_predicate,
         } = self;
 
         let PropagatorSpec {
@@ -38,19 +38,20 @@ where
             checkers,
         } = propagator.create(context.reborrow());
 
-        // The local ID for the reification literal will be one larger than the largest ID
+        // The local ID for the reification predicate will be one larger than the largest ID
         // registered by the wrapped propagator.
-        let reification_literal_id = registration
+        let reification_predicate_id = registration
             .iter()
             .map(|(_, _, lid)| lid)
+            .chain(registration.iter_predicate_events().map(|(_, _, lid)| lid))
             .max()
             .expect("cannot reify propagators that do not register all variables immediately")
             .successor();
 
         registration.add(
-            &self.reification_literal,
+            &self.reification_predicate,
             DomainEvents::BOUNDS,
-            reification_literal_id,
+            reification_predicate_id,
         );
 
         let mut wrapped_checkers = RuntimeCheckers::empty();
@@ -60,7 +61,7 @@ where
                 inference_code.label(),
                 ReifiedChecker {
                     inner: checker,
-                    reification_literal,
+                    reification_predicate,
                 },
             );
         }
@@ -69,8 +70,8 @@ where
 
         let propagator = ReifiedPropagator {
             propagator,
-            reification_literal,
-            reification_literal_id,
+            reification_predicate,
+            reification_predicate_id,
             name,
             reason_buffer: vec![],
         };

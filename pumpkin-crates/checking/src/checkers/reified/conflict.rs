@@ -12,13 +12,16 @@ impl<Atomic: AtomicConstraint + Clone, Var: CheckerVariable<Atomic>> ConflictChe
         premises: &[Atomic],
         consequent: Option<&Atomic>,
     ) -> bool {
-        if self.reification_literal.induced_domain_contains(&state, 0) {
+        if self
+            .reification_predicate
+            .induced_domain_contains(&state, 0)
+        {
             return false;
         }
 
         if let Some(consequent) = consequent
             && self
-                .reification_literal
+                .reification_predicate
                 .does_atomic_constrain_self(consequent)
         {
             self.inner.check(state, premises, None)

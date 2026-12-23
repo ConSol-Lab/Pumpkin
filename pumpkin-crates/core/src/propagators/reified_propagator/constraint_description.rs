@@ -4,15 +4,14 @@ use pumpkin_checking::DomainView;
 use crate::predicates::Predicate;
 use crate::propagation::ConstraintDescription;
 use crate::propagation::SolutionCheck;
-use crate::variables::Literal;
 
 crate::scoped_struct! {
-/// The description of a constraint that only has to hold when the reification literal is true.
+/// The description of a constraint that only has to hold when the reification predicate is true.
 #[derive(Clone, Debug)]
 pub struct HalfReifiedDescription<Description> {
     /// The description of the constraint that is reified.
     pub inner: Description,
-    pub reification_literal: Literal,
+    pub reification_predicate: Predicate,
 }
 }
 
@@ -20,10 +19,11 @@ impl<Description: ConstraintDescription> ConstraintDescription
     for HalfReifiedDescription<Description>
 {
     fn check_solution(&self, domains: &dyn DomainView<Predicate>) -> SolutionCheck {
-        match self.reification_literal.induced_fixed_value(domains) {
+        match self.reification_predicate.induced_fixed_value(domains) {
             Some(1) => self.inner.check_solution(domains),
             Some(_) => SolutionCheck::ConstraintSatisfied,
-            // The half reification holds whatever the literal is when the inner constraint holds.
+            // The half reification holds whatever the value of the reification predicate is when
+            // the inner constraint holds.
             None => match self.inner.check_solution(domains) {
                 SolutionCheck::ConstraintSatisfied => SolutionCheck::ConstraintSatisfied,
                 SolutionCheck::ConstraintViolated | SolutionCheck::Unknown => {
@@ -69,22 +69,22 @@ mod tests {
     }
 
     #[test]
-    fn the_inner_constraint_does_not_have_to_hold_when_the_literal_is_false() {
+    fn the_inner_constraint_does_not_have_to_hold_when_the_reification_predicate_is_false() {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
-        let literal = state.new_literal(None);
+        let reification_predicate = state.new_literal(None);
         let _ = state
             .post(predicate![x == 3])
             .expect("the value is in the domain");
         let _ = state
-            .post(literal.get_false_predicate())
-            .expect("the literal is unassigned");
+            .post(!reification_predicate)
+            .expect("the reification predicate is unassigned");
 
         let description = HalfReifiedDescription {
             inner: NogoodDescription {
                 nogood: Box::from([predicate![x == 3]]),
             },
-            reification_literal: literal,
+            reification_predicate,
         };
 
         assert_eq!(
@@ -94,22 +94,22 @@ mod tests {
     }
 
     #[test]
-    fn the_inner_constraint_has_to_hold_when_the_literal_is_true() {
+    fn the_inner_constraint_has_to_hold_when_the_reification_predicate_is_true() {
         let mut state = State::default();
         let x = state.new_interval_variable(0, 10, None);
-        let literal = state.new_literal(None);
+        let reification_predicate = state.new_literal(None);
         let _ = state
             .post(predicate![x == 3])
             .expect("the value is in the domain");
         let _ = state
-            .post(literal.get_true_predicate())
-            .expect("the literal is unassigned");
+            .post(reification_predicate)
+            .expect("the reification predicate is unassigned");
 
         let description = HalfReifiedDescription {
             inner: NogoodDescription {
                 nogood: Box::from([predicate![x == 3]]),
             },
-            reification_literal: literal,
+            reification_predicate,
         };
 
         assert_eq!(
