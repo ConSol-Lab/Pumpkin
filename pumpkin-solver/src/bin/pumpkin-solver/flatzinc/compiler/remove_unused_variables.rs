@@ -19,7 +19,7 @@ pub(crate) fn run(
 ) -> Result<(), FlatZincError> {
     let mut marked_identifiers = BTreeSet::new();
 
-    mark_identifiers_in_constraints(ast, context, &mut marked_identifiers);
+    mark_identifiers_in_constraints(context, &mut marked_identifiers);
     mark_identifiers_in_arrays(ast, context, &mut marked_identifiers);
 
     // Make sure the objective, which can be unconstrained, is always marked.
@@ -110,16 +110,16 @@ fn mark_identifiers_in_arrays(
     }
 }
 
-/// Go over all constraints and add any identifier in the arguments to the `marked_identifiers` set.
+/// Go over all constraints in `context` and add any identifier in their arguments to the
+/// `marked_identifiers` set.
 fn mark_identifiers_in_constraints(
-    ast: &FlatZincAst,
     context: &mut CompilationContext,
     marked_identifiers: &mut BTreeSet<Rc<str>>,
 ) {
-    for expr in ast
-        .constraint_decls
+    for expr in context
+        .constraints
         .iter()
-        .flat_map(|constraint| &constraint.exprs)
+        .flat_map(|(_, constraint)| &constraint.exprs)
     {
         match expr {
             flatzinc::Expr::VarParIdentifier(id) => {

@@ -1,3 +1,6 @@
+//! Defines [`Assignments`], the current domains of all integer variables together with the trail
+//! of every change made to them, so that earlier domains can be queried and restored.
+
 use crate::basic_types::Trail;
 use crate::containers::HashMap;
 use crate::containers::KeyedVec;
@@ -663,6 +666,21 @@ impl Assignments {
         }
     }
 
+    /// Returns whether the predicate is assigned (either true or false) at the end of the given
+    /// checkpoint.
+    pub(crate) fn is_assigned_at_checkpoint(
+        &self,
+        predicate: Predicate,
+        checkpoint: usize,
+    ) -> bool {
+        self.trail
+            .last_position_at_checkpoint(checkpoint)
+            .is_some_and(|position| {
+                self.evaluate_predicate_at_trail_position(predicate, position)
+                    .is_some()
+            })
+    }
+
     /// Determines whether the provided [`Predicate`] holds at the provided trail position. In case
     /// the predicate is not assigned yet (neither true nor false), returns None.
     pub(crate) fn evaluate_predicate_at_trail_position(
@@ -1293,7 +1311,6 @@ impl IntegerDomain {
         // Perhaps the recursion could be done in a cleaner way,
         // e.g., separate functions dependibng on the type of predicate.
         // For the initial version, the current version is okay.
-        let domain_id = predicate.get_domain();
         let value = predicate.get_right_hand_side();
 
         match predicate.get_predicate_type() {
@@ -1349,7 +1366,7 @@ impl IntegerDomain {
 
                     // Check the lower bound first.
                     if let Some(trail_position) =
-                        self.get_update_info(&predicate!(domain_id >= value + 1))
+                        self.get_update_info(&predicate!(predicate.get_domain() > value))
                     {
                         // The lower bound removed the value from the domain,
                         // report the trail position of the lower bound.
@@ -1357,7 +1374,7 @@ impl IntegerDomain {
                     } else {
                         // The lower bound did not surpass the value,
                         // now check the upper bound.
-                        self.get_update_info(&predicate!(domain_id <= value - 1))
+                        self.get_update_info(&predicate!(predicate.get_domain() < value))
                     }
                 }
             }
@@ -1365,7 +1382,7 @@ impl IntegerDomain {
                 // For equality to hold, both the lower and upper bound predicates must hold.
                 // Check lower bound first.
                 if let Some(lb_trail_position) =
-                    self.get_update_info(&predicate!(domain_id >= value))
+                    self.get_update_info(&predicate!(predicate.get_domain() >= value))
                 {
                     // The lower bound found,
                     // now the check depends on the upper bound.
@@ -1373,7 +1390,7 @@ impl IntegerDomain {
                     // If both the lower and upper bounds are present,
                     // report the trail position of the bound that was set last.
                     // Otherwise, return that the predicate is not on the trail.
-                    self.get_update_info(&predicate!(domain_id <= value))
+                    self.get_update_info(&predicate!(predicate.get_domain() <= value))
                         .map(|ub_trail_position| {
                             if lb_trail_position.trail_position > ub_trail_position.trail_position {
                                 lb_trail_position
@@ -1470,6 +1487,7 @@ impl Iterator for IntegerDomainIterator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::State;
     use crate::engine::notifications::DomainEvent;
 
     #[test]
@@ -1596,6 +1614,28 @@ mod tests {
 
         assert_contains_events(&events, d1, [DomainEvent::LowerBound]);
         assert_contains_events(&events, d1, [DomainEvent::Removal]);
+    }
+
+    #[test]
+    fn predicates_are_assigned_from_the_checkpoint_where_they_are_posted() {
+        let mut state = State::default();
+        let d = state.new_interval_variable(1, 5, None);
+
+        let _ = state.post(predicate!(d >= 2)).expect("non-empty domain");
+        state.new_checkpoint();
+        let _ = state.post(predicate!(d >= 3)).expect("non-empty domain");
+
+        let assignment = &state.assignments;
+
+        // True and false, respectively, at the root.
+        assert!(assignment.is_assigned_at_checkpoint(predicate!(d >= 2), 0));
+        assert!(assignment.is_assigned_at_checkpoint(predicate!(d <= 1), 0));
+
+        assert!(!assignment.is_assigned_at_checkpoint(predicate!(d >= 3), 0));
+        assert!(assignment.is_assigned_at_checkpoint(predicate!(d >= 3), 1));
+
+        assert!(!assignment.is_assigned_at_checkpoint(predicate!(d >= 4), 0));
+        assert!(!assignment.is_assigned_at_checkpoint(predicate!(d >= 4), 1));
     }
 
     #[test]

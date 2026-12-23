@@ -69,17 +69,20 @@ pub(crate) trait PseudoBooleanConstraintEncoderInterface {
 /// [`PseudoBooleanConstraintEncoder`].
 #[derive(Default, Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum PseudoBooleanEncoding {
-    /// Specifies the usage of the generalized totalizer encoding for pseudo-boolean constraints
-    /// \[1\].
+    /// Specifies the usage of the generalized totalizer encoding for pseudo-boolean constraints.
+    ///
+    /// See \[1\] for more information.
     ///
     /// # Bibliography
     /// \[1] "Generalized totalizer encoding for pseudo-boolean constraints.", Joshi Saurabh, Ruben
     /// Martins, Vasco Manquinho; CP '15
     #[default]
     GeneralizedTotalizer,
-    /// Specifies the usage of the cardinality network \[1\] encoding for unweighted cardinality
-    /// constraints in the form `x1 + ... + xn <= k`. The encoding is arc-consistent and
-    /// supports incremental strengthening of the upper bound.
+    /// Specifies the usage of the cardinality network encoding for unweighted cardinality
+    /// constraints in the form `x1 + ... + xn <= k`.
+    ///
+    /// The encoding \[1\] is arc-consistent and supports incremental strengthening of the upper
+    /// bound.
     ///
     /// # Bibliography
     /// \[1\] R. Asín, R. Nieuwenhuis, A. Oliveras, and E. Rodríguez-Carbonell, ‘Cardinality
@@ -318,12 +321,12 @@ impl PseudoBooleanConstraintEncoder {
 
             for term in &weighted_literals {
                 if term.weight > k - self.constant_term
-                    && solver.get_literal_value(term.literal).is_none()
+                    && solver.get_predicate_value(term.literal).is_none()
                 {
                     has_assigned = true;
 
-                    solver.add_clause([(!term.literal).get_true_predicate()], constraint_tag);
-                } else if solver.get_literal_value(term.literal) == Some(true) {
+                    solver.add_clause([!term.literal], constraint_tag);
+                } else if solver.get_predicate_value(term.literal) == Some(true) {
                     self.constant_term += term.weight;
                 }
             }
@@ -336,7 +339,7 @@ impl PseudoBooleanConstraintEncoder {
         // collect terms that are not assigned at the root level
         let unassigned_weighted_literals: Vec<WeightedLiteral> = weighted_literals
             .iter()
-            .filter(|term| solver.get_literal_value(term.literal).is_none())
+            .filter(|term| solver.get_predicate_value(term.literal).is_none())
             .copied()
             .collect();
 
