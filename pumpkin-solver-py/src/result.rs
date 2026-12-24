@@ -20,6 +20,7 @@ pub(crate) enum SatisfactionResult {
 #[pyclass(from_py_object)]
 #[allow(
     clippy::large_enum_variant,
+    variant_size_differences,
     reason = "These will not be stored in bulk, so not an issue"
 )]
 #[derive(Clone)]

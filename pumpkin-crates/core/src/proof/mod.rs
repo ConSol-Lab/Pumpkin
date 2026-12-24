@@ -51,10 +51,10 @@ impl ProofLog {
         let file = File::create(file_path)?;
 
         let sink = if file_path.extension().is_some_and(|ext| ext == "gz") {
-            Sink::GzippedFile(flate2::write::GzEncoder::new(
+            Sink::GzippedFile(Box::new(flate2::write::GzEncoder::new(
                 file,
                 flate2::Compression::fast(),
-            ))
+            )))
         } else {
             Sink::File(file)
         };
@@ -380,7 +380,7 @@ fn map_predicate_to_proof_atomic(
 #[derive(Debug)]
 enum Sink {
     File(File),
-    GzippedFile(flate2::write::GzEncoder<File>),
+    GzippedFile(Box<flate2::write::GzEncoder<File>>),
 }
 
 impl Write for Sink {
