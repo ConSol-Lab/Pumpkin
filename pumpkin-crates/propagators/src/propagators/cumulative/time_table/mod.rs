@@ -56,7 +56,6 @@
 //! Conference, CP 2015, Cork, Ireland, August 31--September 4, 2015, Proceedings 21, 2015, pp.
 //! 149–157.
 
-mod checker;
 mod constraint_description;
 mod explanations;
 mod over_interval_incremental_propagator;
@@ -71,7 +70,6 @@ mod time_table_util;
 #[cfg(test)]
 mod test_suite;
 
-pub use checker::*;
 pub use constraint_description::*;
 pub use explanations::CumulativeExplanationType;
 pub use over_interval_incremental_propagator::*;

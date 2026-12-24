@@ -1,5 +1,7 @@
 #![allow(deprecated, reason = "Will be refactored")]
 
+use pumpkin_checking::checkers::NogoodChecker;
+
 use super::NogoodPropagator;
 use crate::conjunction;
 use crate::containers::StorageKey;
@@ -10,7 +12,6 @@ use crate::proof::ConstraintTag;
 use crate::proof::InferenceCode;
 use crate::propagation::Priority;
 use crate::propagators::nogoods::LearningOptions;
-use crate::propagators::nogoods::NogoodChecker;
 use crate::propagators::nogoods::NogoodPropagatorConstructor;
 use crate::propagators::nogoods::PropagationMode;
 use crate::state::State;
