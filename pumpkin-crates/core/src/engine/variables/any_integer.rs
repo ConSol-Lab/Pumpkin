@@ -1,13 +1,15 @@
 use enumset::EnumSet;
 use itertools::Either;
 use pumpkin_checking::CheckerVariable;
+use pumpkin_checking::DomainView;
 use pumpkin_checking::IntExt;
-use pumpkin_checking::VariableState;
 
 use super::AffineView;
 use super::DomainId;
 use super::IntegerVariable;
 use super::TransformableVariable;
+use crate::checkers::Scope;
+use crate::checkers::ScopeItem;
 use crate::engine::Assignments;
 use crate::engine::notifications::DomainEvent;
 use crate::engine::notifications::OpaqueDomainEvent;
@@ -92,43 +94,63 @@ impl CheckerVariable<Predicate> for AnyInteger {
         dispatch!(self, var => var.atomic_equal(value))
     }
 
-    fn induced_lower_bound(&self, domains: &VariableState<Predicate>) -> IntExt {
+    fn induced_lower_bound<View>(&self, domains: &View) -> IntExt
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         dispatch!(self, var => var.induced_lower_bound(domains))
     }
 
-    fn induced_upper_bound(&self, domains: &VariableState<Predicate>) -> IntExt {
+    fn induced_upper_bound<View>(&self, domains: &View) -> IntExt
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         dispatch!(self, var => var.induced_upper_bound(domains))
     }
 
-    fn induced_fixed_value(&self, domains: &VariableState<Predicate>) -> Option<i32> {
+    fn induced_fixed_value<View>(&self, domains: &View) -> Option<i32>
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         dispatch!(self, var => var.induced_fixed_value(domains))
     }
 
-    fn induced_domain_contains(&self, domains: &VariableState<Predicate>, value: i32) -> bool {
+    fn induced_domain_contains<View>(&self, domains: &View, value: i32) -> bool
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         dispatch!(self, var => var.induced_domain_contains(domains, value))
     }
 
-    fn induced_holes<'this, 'state>(
+    fn induced_holes<'this, 'state, View>(
         &'this self,
-        domains: &'state VariableState<Predicate>,
+        domains: &'state View,
     ) -> impl Iterator<Item = i32> + 'state
     where
         'this: 'state,
+        View: DomainView<Predicate> + ?Sized,
     {
         dispatch!(iter self, var => var.induced_holes(domains))
     }
 
-    fn iter_induced_domain<'this, 'state>(
+    fn iter_induced_domain<'this, 'state, View>(
         &'this self,
-        domains: &'state VariableState<Predicate>,
+        domains: &'state View,
     ) -> Option<impl Iterator<Item = i32> + 'state>
     where
         'this: 'state,
+        View: DomainView<Predicate> + ?Sized,
     {
         match self {
             AnyInteger::DomainId(var) => var.iter_induced_domain(domains).map(Either::Left),
             AnyInteger::Predicate(var) => var.iter_induced_domain(domains).map(Either::Right),
         }
+    }
+}
+
+impl ScopeItem for AnyInteger {
+    fn add_to_scope(&self, scope: &mut Scope) {
+        dispatch!(self, var => var.add_to_scope(scope))
     }
 }
 

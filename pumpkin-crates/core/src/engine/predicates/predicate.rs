@@ -2,8 +2,8 @@ use enumset::EnumSet;
 use enumset::EnumSetType;
 use pumpkin_checking::AtomicConstraint;
 use pumpkin_checking::CheckerVariable;
+use pumpkin_checking::DomainView;
 use pumpkin_checking::IntExt;
-use pumpkin_checking::VariableState;
 
 use crate::engine::Assignments;
 use crate::engine::notifications::OpaqueDomainEvent;
@@ -455,15 +455,24 @@ impl CheckerVariable<Predicate> for Predicate {
         self.equality_predicate(value)
     }
 
-    fn induced_lower_bound(&self, domains: &VariableState<Predicate>) -> IntExt {
+    fn induced_lower_bound<View>(&self, domains: &View) -> IntExt
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         IntExt::Int(domains.is_true(self) as i32)
     }
 
-    fn induced_upper_bound(&self, domains: &VariableState<Predicate>) -> IntExt {
+    fn induced_upper_bound<View>(&self, domains: &View) -> IntExt
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         IntExt::Int(!domains.is_true(&!*self) as i32)
     }
 
-    fn induced_fixed_value(&self, domains: &VariableState<Predicate>) -> Option<i32> {
+    fn induced_fixed_value<View>(&self, domains: &View) -> Option<i32>
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         if domains.is_true(self) {
             Some(1)
         } else if domains.is_true(&!*self) {
@@ -473,29 +482,34 @@ impl CheckerVariable<Predicate> for Predicate {
         }
     }
 
-    fn induced_domain_contains(&self, domains: &VariableState<Predicate>, value: i32) -> bool {
+    fn induced_domain_contains<View>(&self, domains: &View, value: i32) -> bool
+    where
+        View: DomainView<Predicate> + ?Sized,
+    {
         let truth_value = self
             .induced_fixed_value(domains)
             .map(|fixed_value| fixed_value == 1);
         truth_value_contains(truth_value, value)
     }
 
-    fn induced_holes<'this, 'state>(
+    fn induced_holes<'this, 'state, View>(
         &'this self,
-        _domains: &'state VariableState<Predicate>,
+        _domains: &'state View,
     ) -> impl Iterator<Item = i32> + 'state
     where
         'this: 'state,
+        View: DomainView<Predicate> + ?Sized,
     {
         std::iter::empty()
     }
 
-    fn iter_induced_domain<'this, 'state>(
+    fn iter_induced_domain<'this, 'state, View>(
         &'this self,
-        domains: &'state VariableState<Predicate>,
+        domains: &'state View,
     ) -> Option<impl Iterator<Item = i32> + 'state>
     where
         'this: 'state,
+        View: DomainView<Predicate> + ?Sized,
     {
         Some((0..=1).filter(|&value| self.induced_domain_contains(domains, value)))
     }
