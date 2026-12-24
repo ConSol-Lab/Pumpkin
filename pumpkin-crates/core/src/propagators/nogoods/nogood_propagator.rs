@@ -2308,7 +2308,7 @@ mod tests {
             predicate!(x4 == 2),
         ];
         let constraint_tag = state.new_constraint_tag();
-        let inference_code = state.add_inference_checker(
+        let inference_code = state.add_conflict_checker(
             constraint_tag,
             NogoodLabel,
             NogoodChecker {
@@ -2362,7 +2362,7 @@ mod tests {
             predicate!(b == 1),
         ];
         let constraint_tag = state.new_constraint_tag();
-        let inference_code = state.add_inference_checker(
+        let inference_code = state.add_conflict_checker(
             constraint_tag,
             NogoodLabel,
             NogoodChecker {
@@ -2445,7 +2445,7 @@ mod tests {
 
         let nogood = vec![predicate!(x >= 3), predicate!(x != 3), predicate!(y == 1)];
         let constraint_tag = state.new_constraint_tag();
-        let inference_code = state.add_inference_checker(
+        let inference_code = state.add_conflict_checker(
             constraint_tag,
             NogoodLabel,
             NogoodChecker {
